@@ -1099,6 +1099,11 @@ def _unique_path(folder, name):
     return path
 
 
+def _missing_coordinate_notice(skipped):
+    rows = "row" if skipped == 1 else "rows"
+    return f"Skipped {skipped} {rows} with missing coordinates for the map and spatial analyses."
+
+
 def handle_upload_initial(file, session_id):
     session_id = _activate_session(session_id)
     _stash_earlier_outputs(session_id)
@@ -1151,12 +1156,17 @@ def handle_upload_initial(file, session_id):
     if "latitude" in lower_cols and "longitude" in lower_cols:
         lat_col = cached_headers[lower_cols.index("latitude")]
         lon_col = cached_headers[lower_cols.index("longitude")]
+        df0 = df.dropna(subset=[lat_col, lon_col])
 
-        if looks_invalid_latlon(get_cached_df(), lat_col, lon_col):
-            return [[{"role": "assistant", "content":
-                "CSV uploaded. Your coordinates do not appear to be latitude/longitude. "
-                "Please specify X (easting), Y (northing), and the CRS/UTM zone below "
-                "(e.g., 'UTM 10T' or 'EPSG:32610')."}],
+        if df0.empty or looks_invalid_latlon(df0, lat_col, lon_col):
+            if df0.empty:
+                msg = ("No rows have both latitude and longitude. Choose different coordinate "
+                       "columns below or upload a CSV with complete coordinates.")
+            else:
+                msg = ("CSV uploaded. Your coordinates do not appear to be latitude/longitude. "
+                       "Please specify X (easting), Y (northing), and the CRS/UTM zone below "
+                       "(e.g., 'UTM 10T' or 'EPSG:32610').")
+            return [[{"role": "assistant", "content": msg}],
                 gr.update(choices=cached_headers, value=lon_col, visible=True),
                 gr.update(choices=cached_headers, value=lat_col, visible=True),
                 gr.update(visible=True),
@@ -1164,9 +1174,8 @@ def handle_upload_initial(file, session_id):
                 gr.update(visible=True), gr.update(visible=True), gr.update(visible=True),
                 gr.update(visible=True), gr.update(visible=False), session_id]
 
-        df0 = get_cached_df().copy()
-        df0["longitude"] = df0[lon_col]
-        df0["latitude"] = df0[lat_col]
+        df0["longitude"] = df0[lon_col].astype(float)
+        df0["latitude"] = df0[lat_col].astype(float)
 
         from schema_detect import detect_id_column, detect_timestamp_column, ID_COL, TS_COL
         src_id = detect_id_column(df0)
@@ -1200,6 +1209,8 @@ def handle_upload_initial(file, session_id):
         )
         if tips:
             msg += "You can correct me in chat:\n" + "\n".join(f"  - {t}" for t in tips) + "\n\n"
+        if skipped := len(df) - len(df0):
+            msg += _missing_coordinate_notice(skipped) + "\n\n"
         msg += _home_range_help()
 
         return [[{"role": "assistant", "content": msg}],
@@ -1266,60 +1277,58 @@ def handle_upload_initial(file, session_id):
 
 
 def handle_upload_confirm(x_col, y_col, crs_text, session_id):
+    """Return the map (or error HTML) and a skipped-row count on success."""
     _activate_session(session_id)
     df = get_cached_df()
     if df is None:
-        return "<p>No data loaded. Please upload a CSV first.</p>"
-    df = df.copy()
+        return "<p>No data loaded. Please upload a CSV first.</p>", None
 
     if x_col not in df.columns or y_col not in df.columns:
-        return "<p>Selected coordinate columns not found in data.</p>"
+        return "<p>Selected coordinate columns not found in data.</p>", None
 
-    if x_col.lower() in ["longitude", "lon"] and y_col.lower() in ["latitude", "lat"]:
-        try:
-            lon_ok = df[x_col].astype(float).between(-180, 180).all()
-            lat_ok = df[y_col].astype(float).between(-90, 90).all()
-        except Exception:
-            lon_ok = lat_ok = False
+    rows_before = len(df)
+    df = df.dropna(subset=[x_col, y_col])
+    if df.empty:
+        return "<p>No rows have both selected coordinates.</p>", None
+    skipped = rows_before - len(df)
 
-        if lon_ok and lat_ok:
-            df["longitude"] = df[x_col]
-            df["latitude"] = df[y_col]
-        else:
-            if not str(crs_text).strip():
-                return "<p>Your columns are named lon/lat but values are not geographic. Please enter a CRS (e.g., 'UTM 10T' or 'EPSG:32610').</p>"
-            try:
-                epsg = parse_crs_input(crs_text)
-                from pyproj import Transformer
-                transformer = Transformer.from_crs(epsg, 4326, always_xy=True)
-                df["longitude"], df["latitude"] = transformer.transform(df[x_col].values, df[y_col].values)
-            except Exception as e:
-                return f"<p>Failed to convert coordinates: {e}</p>"
+    named_lonlat = x_col.lower() in ["longitude", "lon"] and y_col.lower() in ["latitude", "lat"]
+    if named_lonlat and not looks_invalid_latlon(df, y_col, x_col):
+        df["longitude"] = df[x_col].astype(float)
+        df["latitude"] = df[y_col].astype(float)
     else:
-        if not str(crs_text).strip():
-            return "<p>Please enter a CRS or UTM zone before confirming (e.g., 'UTM 10T' or 'EPSG:32610').</p>"
+        if not str(crs_text or "").strip():
+            return "<p>Please enter a CRS or UTM zone before confirming (e.g., 'UTM 10T' or 'EPSG:32610').</p>", None
         try:
             epsg = parse_crs_input(crs_text)
             from pyproj import Transformer
             transformer = Transformer.from_crs(epsg, 4326, always_xy=True)
-            df["longitude"], df["latitude"] = transformer.transform(df[x_col].values, df[y_col].values)
+            longitude, latitude = transformer.transform(df[x_col].values, df[y_col].values, errcheck=True)
+            df["longitude"], df["latitude"] = longitude, latitude
         except Exception as e:
-            return f"<p>Failed to convert coordinates: {e}</p>"
+            return f"<p>Failed to convert coordinates: {html.escape(str(e))}</p>", None
+        if (df[["latitude", "longitude"]].isna().any().any()
+                or looks_invalid_latlon(df, "latitude", "longitude")):
+            return "<p>Conversion did not produce valid latitude and longitude. Check your columns and CRS.</p>", None
 
     df, _ = detect_and_standardize(df)
     df, _ = _ensure_default_animal_id(df)
+    map_html = build_preview_map(df)
     set_cached_df(df)
     _remember_dataset_session(session_id)
     _persist_session_dataframe(session_id, df)
-    return build_preview_map(df)
+    return map_html, skipped
 
 
 def confirm_and_hint(x_col, y_col, crs_text, chat_history, session_id):
     session_id = _activate_session(session_id)
-    map_html = handle_upload_confirm(x_col, y_col, crs_text, session_id)
-    guidance = _home_range_help()
+    map_html, skipped = handle_upload_confirm(x_col, y_col, crs_text, session_id)
     chat = list(chat_history)
-    chat.append({"role": "assistant", "content": guidance})
+    if skipped is not None:
+        guidance = _home_range_help()
+        if skipped:
+            guidance = _missing_coordinate_notice(skipped) + "\n\n" + guidance
+        chat.append({"role": "assistant", "content": guidance})
     return map_html, chat, session_id
 
 
@@ -2054,6 +2063,10 @@ def handle_chat(chat_history, user_message, session_id, figure_state):
     session_id, df = _get_ready_dataframe(session_id)
     if df is None or "latitude" not in df or "longitude" not in df:
         chat_history.append({"role": "assistant", "content": "Please upload a CSV first (with latitude/longitude)."})
+        yield chat_history, gr.skip(), gr.update(visible=False), _status_clear_update(), gr.update(value=_render_figure_viewer(figure_state)), figure_state
+        return
+    if not (df["latitude"].notna() & df["longitude"].notna()).any():
+        chat_history.append({"role": "assistant", "content": "No rows have both latitude and longitude. Check your coordinate columns before running an analysis."})
         yield chat_history, gr.skip(), gr.update(visible=False), _status_clear_update(), gr.update(value=_render_figure_viewer(figure_state)), figure_state
         return
 
