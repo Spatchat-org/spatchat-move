@@ -16,11 +16,13 @@ def looks_like_latlon(df: pd.DataFrame, x_col: str, y_col: str):
     return None
 
 def looks_invalid_latlon(df: pd.DataFrame, lat_col: str, lon_col: str) -> bool:
-    """True if labeled lat/lon columns are out of bounds."""
+    """True if complete coordinate pairs are absent or outside geographic bounds."""
     try:
-        lat = df[lat_col].astype(float)
-        lon = df[lon_col].astype(float)
-        return not (lat.between(-90, 90).all() and lon.between(-180, 180).all())
+        pairs = df[[lat_col, lon_col]].dropna().astype(float)
+        return pairs.empty or not (
+            pairs[lat_col].between(-90, 90).all()
+            and pairs[lon_col].between(-180, 180).all()
+        )
     except Exception:
         return True
 
