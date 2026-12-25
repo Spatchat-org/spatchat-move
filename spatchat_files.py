@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import html
 import os
+from pathlib import Path
 import shutil
 import tempfile
 import time
@@ -50,9 +51,19 @@ def entry(path: str, group: str, note: str = "", name: Optional[str] = None) -> 
             "source": ""}
 
 
+def is_result_file(path: str) -> bool:
+    parts = Path(path).parts
+    if "reproducible_scripts" not in parts:
+        return True
+    return parts[-2] == "reproducible_scripts" and (
+        parts[-1] in {"README.txt", "input_data.csv", "repro_config.json"}
+        or parts[-1].endswith("_reproduce.txt")
+    )
+
+
 def scan(root: Optional[str], group: str, *, skip_dirs: Iterable[str] = (), skip_names: Iterable[str] = (),
          exts: Optional[Iterable[str]] = None, recursive: bool = True, note_for: Optional[Callable[[str], str]] = None,
-         limit: int = 400) -> list[dict]:
+         limit: int = 400, file_filter: Optional[Callable[[str], bool]] = None) -> list[dict]:
     """Files under `root`, newest first. `note_for(path)` can describe each one."""
     if not root or not os.path.isdir(root):
         return []
@@ -68,6 +79,8 @@ def scan(root: Optional[str], group: str, *, skip_dirs: Iterable[str] = (), skip
             if wanted is not None and os.path.splitext(fn)[1].lower() not in wanted:
                 continue
             full = os.path.join(cur, fn)
+            if file_filter is not None and not file_filter(full):
+                continue
             try:
                 mtime = os.path.getmtime(full)
             except OSError:
@@ -106,7 +119,10 @@ def _rows(entries: list[dict]) -> list[list]:
             size, age = _fmt_size(st.st_size), _fmt_age(st.st_mtime)
         except OSError:
             size, age = "missing", ""
-        origin = "Uploaded" if e["group"] == UPLOADED else "Produced"
+        origin = e.get("origin", "Uploaded" if e["group"] == UPLOADED else "Produced")
+        if e.get("run"):
+            status = "Current" if e.get("current") else "Earlier"
+            origin = f"{status} · {e['source']} · {e['run']}"
         rows.append([False, e["name"], origin, e.get("source", ""), e.get("note", ""), size, age])
     return rows
 
@@ -355,6 +371,8 @@ def preview(path: Optional[str]):
 # ----------------------------------------------------------------------------------------------
 # the panel
 # ----------------------------------------------------------------------------------------------
+from mobile.markup import UPLOAD_ACTIONS
+
 CSS = """
 <style>
 /* Only while the tab is the visible one: Gradio hides the others with an inline display:none. */
@@ -405,13 +423,17 @@ class Panel:
         return [self.table, self.paths]
 
     @staticmethod
+    def file_path(selection):
+        return selection["path"] if isinstance(selection, dict) else selection
+
+    @staticmethod
     def ticked(rows, paths) -> list[str]:
         """Paths of the rows whose Remove box is ticked."""
         try:
             data = rows.values.tolist() if hasattr(rows, "values") else list(rows or [])
         except Exception:
             data = []
-        return [paths[i] for i, r in enumerate(data) if i < len(paths or []) and r and bool(r[0])]
+        return [Panel.file_path(paths[i]) for i, r in enumerate(data) if i < len(paths or []) and r and bool(r[0])]
 
     def updates(self, gr, uploaded: list[dict], produced: list[dict], message: Optional[str] = None,
                 problems: Iterable[str] = (), preview_path: Optional[str] = None, reset_preview: bool = False):
@@ -428,13 +450,12 @@ class Panel:
         status = gr.skip() if message is None else gr.update(value=note)
         if preview_path or reset_preview:
             head, table, image = preview(preview_path if preview_path else None)
-            p_info, p_table, p_image = (gr.update(value=head), gr.update(value=_empty_table() if table is None else table),
-                                        gr.update(value=image))
+            p_info, p_table, p_image = self.preview_updates(gr, head, table, image)
         else:
             p_info = p_table = p_image = gr.skip()
         return (
-            gr.update(value=_rows(entries) or None),
-            [e["path"] for e in entries],
+            gr.update(value=_rows(entries) or None, elem_classes=[] if entries else ["movement-no-files"]),
+            [{"path": e["path"], "dataset": e["dataset"]} if "dataset" in e else e["path"] for e in entries],
             gr.update(value=None, interactive=False),
             status,
             p_info, p_table, p_image,
@@ -449,20 +470,49 @@ class Panel:
         """Row click: show that file below the table."""
         try:
             idx = evt.index[0] if isinstance(evt.index, (list, tuple)) else int(evt.index)
-            path = (paths or [])[idx]
+            path = self.file_path((paths or [])[idx])
         except Exception:
             return gr.skip(), gr.skip(), gr.skip()
         head, table, image = preview(path)
-        return gr.update(value=head), gr.update(value=_empty_table() if table is None else table), gr.update(value=image)
+        return self.preview_updates(gr, head, table, image)
+
+    @staticmethod
+    def preview_updates(gr, head, table, image):
+        return (
+            gr.update(value=head),
+            gr.update(value=_empty_table() if table is None else table,
+                      elem_classes=["movement-preview-empty"] if table is None else []),
+            gr.update(value=image, elem_classes=[] if image else ["movement-preview-empty"]),
+        )
 
 
-def build(gr, *, label: str = "Files") -> Panel:
+def build(gr, *, label: str = "Files", wire_preview: bool = True) -> Panel:
     """Build the Files tab. Call inside `with gr.Tabs(...)`. The layout is the same in every room."""
-    with gr.Tab(label, id="files", elem_id="spatchat-files-pane"):
-        gr.HTML(CSS)
-        gr.HTML('<div class="spatchat-files-title">Your files &mdash; tick <i>Remove</i> to delete, click a row to open it</div>')
+    # Mount the grids before input activation. WebKit can block a touch
+    # acknowledgement while Gradio mounts two grids inside a tab click.
+    with gr.Tab(label, id="files", elem_id="spatchat-files-pane", render_children=True):
+        gr.HTML(CSS, elem_id="movement-files-style")
+        gr.HTML("""
+            <section class="movement-files-welcome movement-mobile">
+              <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"
+                   stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 7V5h7l2 2h9v13H3z"/></svg>
+              <h2>Your files</h2><p>Uploaded tracks and analysis results appear here.</p>
+              """ + UPLOAD_ACTIONS + """
+            </section>
+            <section class="movement-files-heading movement-mobile" data-movement-controls>
+              <div><h2>Your files</h2></div>
+              <button type="button" class="movement-link" data-action="upload">Add CSV</button>
+            </section>""", elem_id="movement-files-heading")
+        gr.HTML('''<div class="movement-mobile" data-movement-controls>
+          <button type="button" class="movement-link" data-action="download">Download results</button>
+        </div>''', elem_id="movement-files-results")
+        archive_status = gr.HTML(elem_id="movement-archive-status")
+        archive_download = gr.DownloadButton("Download saved result", value=None, visible=False,
+                                             elem_id="movement-archive-download")
+        gr.HTML('<div class="spatchat-files-title movement-desktop-only">Your files &mdash; tick <i>Remove</i> to delete, click a row to open it</div>',
+                elem_id="spatchat-files-title")
         kwargs = dict(value=None, headers=COLUMNS, datatype=["bool", "str", "str", "str", "str", "str", "str"],
-                      interactive=True, wrap=False, label="Files", show_label=False, elem_id="spatchat-files-list")
+                      interactive=True, wrap=False, label="Files", show_label=False, elem_id="spatchat-files-list", elem_classes=["movement-no-files"])
         import inspect
 
         accepted = set(inspect.signature(gr.Dataframe.__init__).parameters)
@@ -479,12 +529,16 @@ def build(gr, *, label: str = "Files") -> Panel:
                                              elem_id="spatchat-files-download")
             refresh_btn = gr.Button("Refresh", size="sm", scale=0, elem_id="spatchat-files-refresh")
         status = gr.HTML(value="", elem_id="spatchat-files-status")
+        with gr.Row(elem_id="movement-dataset-actions"):
+            preview_mode = gr.Radio([("Raw", "raw"), ("Standardized", "standardized")],
+                                    value="raw", label="Data preview", visible=False)
+            make_active = gr.Button("Make active", visible=False, size="sm")
         p_info = gr.HTML(value=_hint("Nothing here yet. Click + in the chat or drag a file onto the panel, "
                                      "then click a file to look inside it."))
         p_table = gr.Dataframe(value=_empty_table(), interactive=False, wrap=False, show_label=False, label="Preview",
-                               elem_id="spatchat-files-preview-table")
+                               elem_id="spatchat-files-preview-table", elem_classes=["movement-preview-empty"])
         p_image = gr.Image(value=None, type="filepath", show_label=False, interactive=False, height=300,
-                           elem_id="spatchat-files-preview-image")
+                           elem_id="spatchat-files-preview-image", elem_classes=["movement-preview-empty"])
     panel = Panel(table, paths, download_btn, remove_btn, refresh_btn, status, p_info, p_table, p_image)
 
     def _open(row_paths, evt):
@@ -493,7 +547,10 @@ def build(gr, *, label: str = "Files") -> Panel:
     # Gradio decides to pass the click by looking at this annotation; with postponed annotations it must be set by hand.
     _open.__annotations__["evt"] = gr.SelectData
 
-    table.select(_open, inputs=[paths], outputs=[p_info, p_table, p_image], show_progress="hidden")
+    if wire_preview:
+        table.select(_open, inputs=[paths], outputs=[p_info, p_table, p_image], show_progress="hidden")
+    panel.preview_mode, panel.make_active = preview_mode, make_active
+    panel.archive_status, panel.archive_download = archive_status, archive_download
     return panel
 
 

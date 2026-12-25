@@ -1,25 +1,18 @@
-These are reusable method-specific reproducibility script templates for SpatChat.
+SpatChat scientific reproduction
 
-Export behavior:
-- The app copies only the scripts relevant to methods requested in the current session.
-- It also bundles:
-  - input_data.csv : the exact standardized dataset used in the session
-  - repro_config.json : the session-specific argument values used by SpatChat
+Create an isolated Python environment using the Python version and numerical
+package versions in requirements.txt. The archive contains the scientific
+runtime maintained by the room. It does not need the room, a map server,
+credentials, inference or external input.
 
-Usage:
-- Rename any copied .txt script to .py if you want to run it directly.
-- Each script has a USER ARGUMENTS section at the top.
-- By default, scripts read values from repro_config.json when present.
-- Reviewers can inspect or modify those arguments explicitly without using SpatChat or an LLM.
+Run python reproduce.py to recreate all methods in this analysis. To replay a
+single method, use python METHOD_reproduce.txt or rename that file to .py.
+By default the runner reads the bundled input_data.csv and repro_config.json
+and writes to reproduced_outputs. Use --input, --config and --output to change
+these paths. Outputs must be written to an empty directory.
 
-Current state:
-- mcp_reproduce.txt is standalone and does not depend on this repository's Python modules.
-- kde_reproduce.txt is standalone and reproduces the KDE raster/contour export files.
-- locoh_reproduce.txt is standalone and reproduces the LoCoH JSON/GeoJSON export files.
-- akde_reproduce.txt is standalone when exported with its readable sibling ctmm_py
-  runtime folder, and reproduces the AKDE raster/contour/CI/variogram export files.
-- dbbmm_reproduce.txt is standalone and reproduces the dBBMM raster/isopleth export files.
-- displacement_reproduce.txt, step_lengths_reproduce.txt, turning_angles_reproduce.txt,
-  autocorrelation_reproduce.txt, and hmm_reproduce.txt are also available and use the
-  bundled movement_common.py.txt helper.
-- The app copies only the templates relevant to the methods actually run in the session.
+The settings file records the parameters and contour levels used by this
+analysis. Raster coordinates are in the estimator's projected CRS, with
+distances in meters. GeoJSON is exported in WGS84 and areas in square kilometers.
+Package and platform versions can affect last-bit numerical and plot rendering
+results. Treat the original archive and its analysis.json as the run record.

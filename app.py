@@ -1,5 +1,6 @@
 # app.py
 import os
+from contextvars import ContextVar, copy_context
 # Structured logging: the shared module comes from the gateway (skipped when this room runs on its own).
 try:
     import spatchat_log
@@ -29,7 +30,8 @@ import inspect
 import uuid
 import base64
 import html
-from dataclasses import asdict, is_dataclass
+from dataclasses import asdict, is_dataclass, replace
+from pathlib import Path
 
 import gradio as gr
 import pandas as pd
@@ -42,18 +44,18 @@ matplotlib.use("Agg", force=True)
 # ---- Local modules ----
 from storage import (
     get_cached_df, set_cached_df,
-    get_cached_headers, set_cached_headers,
+    set_cached_headers,
     clear_all_results,
     mcp_results, kde_results, akde_results,
     requested_percents, requested_kde_percents, requested_akde_percents,
-    save_all_mcps_zip,
+    save_all_mcps_zip, write_analysis_assets,
     set_locoh_results, get_locoh_results,
     set_dbbmm_results, get_dbbmm_results,
     requested_dbbmm_percents,
     set_akde_results, get_akde_results,
     set_current_session, set_output_dir, get_output_dir,
     get_repro_manifest, set_repro_manifest,
-    delete_session,
+    delete_session, analysis_results,
 )
 
 from llm_utils import ask_llm, ask_llm_stream
@@ -66,9 +68,12 @@ except ImportError:  # launched without spatchat-gateway's client/ on PYTHONPATH
 
 from crs_utils import parse_crs_input
 from map_utils import render_empty_map
-from coords_utils import looks_like_latlon, looks_invalid_latlon, parse_levels_from_text
+from coords_utils import looks_invalid_latlon, parse_levels_from_text
 from map_layers import build_preview_map, build_results_map
 import spatchat_files as sfiles
+from mobile.markup import METHOD_HELP, SHARE_LINKS, UPLOAD_ACTIONS
+from movement_workspace import Dataset, PendingUpload, Run, Workspace
+from movement_cumulative import package_cumulative, write_cumulative_outputs
 from schema_detect import (
     detect_and_standardize,
     parse_metadata_command,
@@ -77,22 +82,17 @@ from schema_detect import (
 )
 from dataset_context import build_dataset_context
 
-from methods.locoh import compute_locoh, LoCoHParams
-from methods.dbbmm import compute_dbbmm, DBBMMParams
-from methods.kde import add_kdes, KDEParams
-from methods.akde import add_akdes, AKDEParams
-from movement_analysis import (
-    run_autocorrelation_analysis,
-    run_displacement_analysis,
-    run_hmm_state_analysis,
-    run_step_length_analysis,
-    run_turning_angle_analysis,
-)
+from methods.locoh import LoCoHParams
+from methods.dbbmm import DBBMMParams
+from methods.kde import KDEParams
+from methods.akde import AKDEParams
+from movement_science import ensure_area_chart, run_home_range, run_movement_analyses
+from movement_repro import export_reproduction, export_cumulative_runtime
+
 
 print("Starting SpatChat: Home Range Analysis (app.py) — handlers only")
 
 os.environ["GRADIO_SHOW_API"] = "0"
-REPRO_TEMPLATE_DIR = os.path.join(os.path.dirname(__file__), "reproducible_scripts")
 
 import numpy as _np
 import pandas as _pd
@@ -209,80 +209,6 @@ def _merge_repro_manifest(
     set_repro_manifest(manifest)
 
 
-def _write_repro_scripts(output_dir: str) -> list[str]:
-    manifest = get_repro_manifest()
-    script_dir = os.path.join(output_dir, "reproducible_scripts")
-    os.makedirs(script_dir, exist_ok=True)
-    paths = []
-    df_current = get_cached_df()
-    if df_current is not None:
-        df_current.to_csv(os.path.join(script_dir, "input_data.csv"), index=False)
-    config_path = os.path.join(script_dir, "repro_config.json")
-    with open(config_path, "w", encoding="utf-8") as f:
-        json.dump(manifest, f, indent=2)
-    paths.append(config_path)
-
-    if os.path.exists(os.path.join(REPRO_TEMPLATE_DIR, "README.txt")):
-        target = os.path.join(script_dir, "README.txt")
-        shutil.copyfile(os.path.join(REPRO_TEMPLATE_DIR, "README.txt"), target)
-        paths.append(target)
-
-    def copy_ctmm_py_runtime() -> list[str]:
-        src_root = os.path.join(os.path.dirname(__file__), "methods", "ctmm_py")
-        dst_root = os.path.join(script_dir, "ctmm_py")
-        if not os.path.exists(src_root):
-            return []
-        if os.path.exists(dst_root):
-            shutil.rmtree(dst_root)
-        copied = []
-        skip_dirs = {"__pycache__"}
-        skip_files: set[str] = set()
-        for root, dirs, files in os.walk(src_root):
-            dirs[:] = [d for d in dirs if d not in skip_dirs]
-            rel_dir = os.path.relpath(root, src_root)
-            target_dir = dst_root if rel_dir == "." else os.path.join(dst_root, rel_dir)
-            os.makedirs(target_dir, exist_ok=True)
-            for file in files:
-                if not file.endswith(".py") or file.endswith(".pyc") or file in skip_files:
-                    continue
-                src = os.path.join(root, file)
-                dst = os.path.join(target_dir, file)
-                shutil.copyfile(src, dst)
-                copied.append(dst)
-        return copied
-
-    template_map = {
-        "mcp": ("mcp_reproduce.txt", bool(manifest.get("mcp", {}).get("percents"))),
-        "kde": ("kde_reproduce.txt", bool(manifest.get("kde", {}).get("percents"))),
-        "akde": ("akde_reproduce.txt", bool(manifest.get("akde", {}).get("percents"))),
-        "locoh": ("locoh_reproduce.txt", bool(manifest.get("locoh", {}).get("requested"))),
-        "dbbmm": ("dbbmm_reproduce.txt", bool(manifest.get("dbbmm", {}).get("percents"))),
-        "displacement": ("displacement_reproduce.txt", bool(manifest.get("movement", {}).get("displacement"))),
-        "step_lengths": ("step_lengths_reproduce.txt", bool(manifest.get("movement", {}).get("step_lengths"))),
-        "turning_angles": ("turning_angles_reproduce.txt", bool(manifest.get("movement", {}).get("turning_angles"))),
-        "autocorrelation": ("autocorrelation_reproduce.txt", bool(manifest.get("movement", {}).get("autocorrelation"))),
-        "hmm": ("hmm_reproduce.txt", bool(manifest.get("movement", {}).get("hmm"))),
-    }
-    for _, (filename, needed) in template_map.items():
-        if not needed:
-            continue
-        src = os.path.join(REPRO_TEMPLATE_DIR, filename)
-        if not os.path.exists(src):
-            continue
-        dst = os.path.join(script_dir, filename)
-        shutil.copyfile(src, dst)
-        paths.append(dst)
-        if filename == "akde_reproduce.txt":
-            paths.extend(copy_ctmm_py_runtime())
-    if any(manifest.get("movement", {}).get(key) for key in ("displacement", "step_lengths", "turning_angles", "autocorrelation", "hmm")):
-        helper_src = os.path.join(REPRO_TEMPLATE_DIR, "movement_common.py.txt")
-        if os.path.exists(helper_src):
-            helper_dst = os.path.join(script_dir, "movement_common.py.txt")
-            shutil.copyfile(helper_src, helper_dst)
-            paths.append(helper_dst)
-    return paths
-
-
 def parse_kv_tokens(text: str) -> dict:
     toks = {}
     for m in re.finditer(r'([A-Za-z_]+)\s*=\s*([^\s]+)', text):
@@ -313,9 +239,23 @@ _PENDING_QUESTION_DEFAULTS = {
     "id_prompted": False,
 }
 _PENDING_BY_SESSION: dict[str, dict[str, bool]] = {}
-_LAST_DATA_SESSION_ID: str | None = None
 _ACTIVE_FILE: dict[str, str] = {}  # session id -> path of the uploaded file behind the current dataset
 _GRADIO_SESSION_MAP: dict[str, str] = {}
+_WORKSPACES: dict[str, Workspace] = {}
+_SESSION_REGISTRY_LOCK = threading.Lock()
+_ANALYSIS_CONTEXT = ContextVar("movement_analysis", default=None)
+
+
+def _workspace(session_id):
+    context = _ANALYSIS_CONTEXT.get()
+    if context and context[0] == session_id:
+        return context[3]
+    with _SESSION_REGISTRY_LOCK:
+        workspace = _WORKSPACES.get(session_id)
+        if workspace is None:
+            workspace = _WORKSPACES[session_id] = Workspace()
+        return workspace
+
 
 
 def _current_gradio_session_hash() -> str | None:
@@ -331,36 +271,39 @@ def _current_gradio_session_hash() -> str | None:
     return str(session_hash).strip() or None
 
 
-def _register_gradio_session(session_id: str | None) -> None:
+def _cleanup_session_resources(session_id: str | None, *, idle_since: float | None = None) -> None:
     sid = (session_id or "").strip()
     if not sid:
         return
-    request_hash = _current_gradio_session_hash()
-    if request_hash:
-        _GRADIO_SESSION_MAP[request_hash] = sid
-
-
-def _cleanup_session_resources(session_id: str | None) -> None:
-    sid = (session_id or "").strip()
-    if not sid:
+    with _SESSION_REGISTRY_LOCK:
+        workspace = _WORKSPACES.get(sid)
+    if workspace is None:
+        shutil.rmtree(Path(SESSIONS_ROOT) / sid, ignore_errors=True)
         return
-    _PENDING_BY_SESSION.pop(sid, None)
-    global _LAST_DATA_SESSION_ID
-    if _LAST_DATA_SESSION_ID == sid:
-        _LAST_DATA_SESSION_ID = None
-    delete_session(sid)
-    session_root = os.path.join(SESSIONS_ROOT, sid)
-    if os.path.exists(session_root):
-        shutil.rmtree(session_root, ignore_errors=True)
-    for key, value in list(_GRADIO_SESSION_MAP.items()):
-        if value == sid:
-            _GRADIO_SESSION_MAP.pop(key, None)
+    with workspace.lock:
+        with _SESSION_REGISTRY_LOCK:
+            if _WORKSPACES.get(sid) is not workspace:
+                return
+            if idle_since is not None and _LAST_SEEN.get(sid, 0.0) > idle_since:
+                return
+            workspace.expired = True
+            _WORKSPACES.pop(sid)
+            _LAST_SEEN.pop(sid, None)
+            for key, value in list(_GRADIO_SESSION_MAP.items()):
+                if value == sid:
+                    _GRADIO_SESSION_MAP.pop(key, None)
+        for dataset in workspace.datasets.values():
+            delete_session(dataset.id)
+            _PENDING_BY_SESSION.pop(dataset.id, None)
+        _ACTIVE_FILE.pop(sid, None)
+        _PENDING_BY_SESSION.pop(sid, None)
+        delete_session(sid)
+        if not workspace.running:
+            shutil.rmtree(Path(SESSIONS_ROOT) / sid, ignore_errors=True)
 
 
 def _cleanup_if_still_idle(sid: str, closed_at: float) -> None:
-    if _LAST_SEEN.get(sid, 0.0) > closed_at:
-        return  # the visitor came back (the "close" was a dropped connection, not a closed tab)
-    _cleanup_session_resources(sid)
+    _cleanup_session_resources(sid, idle_since=closed_at)
 
 
 def _cleanup_current_browser_session() -> None:
@@ -369,7 +312,8 @@ def _cleanup_current_browser_session() -> None:
     request_hash = _current_gradio_session_hash()
     if not request_hash:
         return
-    sid = _GRADIO_SESSION_MAP.pop(request_hash, None)
+    with _SESSION_REGISTRY_LOCK:
+        sid = _GRADIO_SESSION_MAP.get(request_hash)
     if sid:
         timer = threading.Timer(_UNLOAD_GRACE_SECONDS, _cleanup_if_still_idle, args=(sid, time.time()))
         timer.daemon = True
@@ -403,30 +347,39 @@ _UNLOAD_GRACE_SECONDS = 15 * 60       # how long a "closed" tab's data is kept b
 
 def _activate_session(session_id: str | None) -> str:
     sid = (session_id or "").strip()
-    if not sid:
-        # An event can arrive before the new session id has travelled back to the browser (a chip clicked while
-        # "Try sample data" is still running). Use the session this same browser connection already has, rather
-        # than starting a second, empty one.
-        request_hash = _current_gradio_session_hash()
-        sid = _GRADIO_SESSION_MAP.get(request_hash, "") if request_hash else ""
-    sid = sid or str(uuid.uuid4())
-    _LAST_SEEN[sid] = time.time()
-    session_root = os.path.join(SESSIONS_ROOT, sid)
-    upload_dir = os.path.join(session_root, "uploads")
-    output_dir = os.path.join(session_root, "outputs")
-    os.makedirs(upload_dir, exist_ok=True)
-    os.makedirs(output_dir, exist_ok=True)
-    set_current_session(sid)
-    set_output_dir(output_dir)
-    _register_gradio_session(sid)
+    context = _ANALYSIS_CONTEXT.get()
+    if context and context[0] == sid:
+        _, key, output, _ = context
+        output.mkdir(parents=True, exist_ok=True)
+        set_current_session(key)
+        set_output_dir(str(output))
+        return sid
+
+    request_hash = _current_gradio_session_hash()
+    with _SESSION_REGISTRY_LOCK:
+        if request_hash and (not sid or sid not in _WORKSPACES):
+            sid = _GRADIO_SESSION_MAP.get(request_hash) or str(uuid.uuid4())
+        sid = sid or str(uuid.uuid4())
+        if request_hash:
+            _GRADIO_SESSION_MAP[request_hash] = sid
+        workspace = _WORKSPACES.get(sid)
+        if workspace is None:
+            workspace = _WORKSPACES[sid] = Workspace()
+        _LAST_SEEN[sid] = time.time()
+    with workspace.lock:
+        if workspace.expired:
+            return _activate_session(None)
+        session_root = Path(SESSIONS_ROOT) / sid
+        dataset = workspace.active
+        key = dataset.id if dataset else sid
+        output = session_root / "datasets" / key if dataset else session_root / "outputs"
+        output.mkdir(parents=True, exist_ok=True)
+        set_current_session(key)
+        set_output_dir(str(output))
+        if dataset is not None and get_cached_df() is None:
+            set_cached_df(dataset.frame)
+            set_cached_headers(list(dataset.frame.columns))
     return sid
-
-
-def _remember_dataset_session(session_id: str | None) -> None:
-    global _LAST_DATA_SESSION_ID
-    sid = (session_id or "").strip()
-    if sid:
-        _LAST_DATA_SESSION_ID = sid
 
 
 def _ensure_dataset_session(session_id: str | None) -> str:
@@ -437,7 +390,8 @@ def _ensure_dataset_session(session_id: str | None) -> str:
 
 
 def _session_dataframe_path(session_id: str) -> str:
-    return os.path.join(SESSIONS_ROOT, session_id, "uploads", "_spatchat_cached_df.csv")
+    # Each accepted version owns its cache. A running analysis uses its run directory.
+    return os.path.join(get_output_dir(), "_spatchat_cached_df.csv")
 
 
 def _persist_session_dataframe(session_id: str, df: pd.DataFrame | None) -> None:
@@ -456,29 +410,9 @@ def _restore_session_dataframe(session_id: str) -> bool:
         df = pd.read_csv(path)
         set_cached_df(df)
         set_cached_headers(list(df.columns))
-        _remember_dataset_session(session_id)
         return True
     except Exception:
         return False
-
-
-def _find_latest_dataset_session() -> str | None:
-    best_sid = None
-    best_mtime = None
-    try:
-        for entry in os.scandir(SESSIONS_ROOT):
-            if not entry.is_dir():
-                continue
-            path = _session_dataframe_path(entry.name)
-            if not os.path.exists(path):
-                continue
-            mtime = os.path.getmtime(path)
-            if best_mtime is None or mtime > best_mtime:
-                best_sid = entry.name
-                best_mtime = mtime
-    except Exception:
-        return None
-    return best_sid
 
 
 def _current_dataset_context(session_id: str | None = None):
@@ -793,38 +727,6 @@ def _is_level_only_followup(text: str) -> bool:
     return bool(tokens) and all(re.fullmatch(r"(100|[1-9]?[0-9])", tok) for tok in tokens)
 
 
-def _followup_estimator_from_history(history: list[dict]) -> str | None:
-    keywords = ("akde", "dbbmm", "locoh", "kde", "mcp")
-    for item in reversed(history or []):
-        content = str((item or {}).get("content") or "").lower()
-        for keyword in keywords:
-            if re.search(rf"\b{keyword}\b", content):
-                return keyword
-    return None
-
-
-
-
-def _run_movement_analyses(df: pd.DataFrame, requests: dict, output_dir: str) -> list[str]:
-    msgs = []
-    if requests.get("displacement"):
-        res = run_displacement_analysis(df, output_dir)
-        msgs.append(res["message"])
-    if requests.get("step_lengths"):
-        res = run_step_length_analysis(df, output_dir)
-        msgs.append(res["message"])
-    if requests.get("turning_angles"):
-        res = run_turning_angle_analysis(df, output_dir)
-        msgs.append(res["message"])
-    if requests.get("autocorrelation"):
-        res = run_autocorrelation_analysis(df, output_dir)
-        msgs.append(res["message"])
-    if requests.get("hmm"):
-        res = run_hmm_state_analysis(df, output_dir, n_states=int(requests.get("states", 3)))
-        msgs.append(res["message"])
-    return msgs
-
-
 def _file_to_browser_src(path: str) -> str | None:
     if not path or not os.path.exists(path):
         return None
@@ -882,50 +784,6 @@ def _csv_table_html(path: str, max_rows: int = 24) -> str | None:
     )
 
 
-def _ensure_area_chart(output_dir: str) -> str | None:
-    """Bar chart of home_range_areas.csv (area per animal, one bar per estimator), rebuilt when the table changes."""
-    csv_path = os.path.join(output_dir, "home_range_areas.csv")
-    png_path = os.path.join(output_dir, "home_range_areas_chart.png")
-    if not os.path.isfile(csv_path):
-        return None
-    try:
-        if os.path.isfile(png_path) and os.path.getmtime(png_path) >= os.path.getmtime(csv_path):
-            return png_path
-        import matplotlib.pyplot as plt
-        from map_layers import _ANIMAL_PALETTE
-
-        df = pd.read_csv(csv_path)
-        if not {"animal_id", "type", "area_km2"}.issubset(df.columns) or df.empty:
-            return None
-        animals = list(dict.fromkeys(df["animal_id"].astype(str)))
-        kinds = list(dict.fromkeys(df["type"].astype(str)))
-        width = 0.8 / max(1, len(kinds))
-        fig, ax = plt.subplots(figsize=(max(5.5, 0.55 * len(animals) * len(kinds) + 3), 4.2))
-        for i, kind in enumerate(kinds):
-            sub = df[df["type"].astype(str) == kind].assign(animal_id=lambda d: d["animal_id"].astype(str)).set_index("animal_id")
-            vals = [float(sub["area_km2"].get(a, float("nan"))) for a in animals]
-            xs = [j - 0.4 + width * (i + 0.5) for j in range(len(animals))]
-            yerr = None
-            if {"ci_low_km2", "ci_high_km2"}.issubset(sub.columns):
-                lo = [vals[j] - float(sub["ci_low_km2"].get(a, float("nan"))) for j, a in enumerate(animals)]
-                hi = [float(sub["ci_high_km2"].get(a, float("nan"))) - vals[j] for j, a in enumerate(animals)]
-                if not all(pd.isna(v) for v in lo + hi):
-                    yerr = [[0 if pd.isna(v) else v for v in lo], [0 if pd.isna(v) else v for v in hi]]
-            ax.bar(xs, vals, width, label=kind, color=_ANIMAL_PALETTE[i % len(_ANIMAL_PALETTE)], yerr=yerr, capsize=3)
-        ax.set_xticks(range(len(animals)))
-        ax.set_xticklabels(animals, rotation=30 if len(animals) > 4 else 0, ha="right" if len(animals) > 4 else "center")
-        ax.set_ylabel("Area (km²)")
-        ax.set_title("Home range area by animal and estimator")
-        ax.legend(frameon=False, fontsize=8)
-        fig.tight_layout()
-        fig.savefig(png_path, dpi=130)
-        plt.close(fig)
-        return png_path
-    except Exception as exc:  # a chart is a bonus: never break the Plots tab over it
-        print("[move] could not draw the home-range chart:", exc)
-        return None
-
-
 def _collect_figure_entries(output_dir: str, akde_data: dict | None = None) -> list[dict]:
     figures = []
     seen_ids = set()
@@ -970,7 +828,7 @@ def _collect_figure_entries(output_dir: str, akde_data: dict | None = None) -> l
     for fig_id, title, subtitle, rel_path_parts in movement_specs:
         add_figure(fig_id, title, subtitle, os.path.join(output_dir, *rel_path_parts))
 
-    add_figure("home-range-chart", "Home Range Areas", "Area per animal and estimator", _ensure_area_chart(output_dir))
+    add_figure("home-range-chart", "Home Range Areas", "Area per animal and estimator", ensure_area_chart(output_dir))
     add_table(
         "home-range-areas",
         "Home Range Areas (table)",
@@ -1026,7 +884,22 @@ def _merge_figure_history(existing: list[dict] | None, discovered: list[dict]) -
     return merged, active_index
 
 
-_EMPTY_PLOTS_HTML = '<div class="spatchat-empty-state"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="M7 15l4-5 3 3 5-7"/></svg><div class="spatchat-empty-title">No plots yet</div><div class="spatchat-empty-text">Upload a dataset, then ask for an analysis such as &ldquo;run movement analysis&rdquo; or &ldquo;95% KDE&rdquo;. Plots and tables will appear here.</div></div>'
+_EMPTY_PLOTS_HTML = """
+<div class="spatchat-empty-state">
+  <svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5"
+       stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 3v18h18m-14-6 4-5 3 3 5-7"/></svg>
+  <div class="spatchat-empty-title">No plots yet</div>
+  <div class="spatchat-empty-text movement-desktop-only">Upload a dataset, then ask for an analysis such as
+    &ldquo;run movement analysis&rdquo; or &ldquo;95% KDE&rdquo;. Plots and tables will appear here.</div>
+  <div class="movement-mobile movement-empty-actions">
+    <div class="movement-without-track"><p>Add a track to create plots and tables.</p>""" + UPLOAD_ACTIONS + """</div>
+    <div class="movement-with-track" data-movement-controls>
+      <p>Analyze your track to see step lengths, home ranges, and other results.</p>
+      <p>Choose Analyze in the message bar to get started.</p>
+    </div>
+  </div>
+</div>"""
+
 
 
 def _render_figure_viewer(figures: list[dict] | None, active_index: int = 0) -> str:
@@ -1067,28 +940,6 @@ def _render_figure_viewer(figures: list[dict] | None, active_index: int = 0) -> 
 # --------------------------------------------------------------------------------------
 # Upload flow
 # --------------------------------------------------------------------------------------
-def _stash_earlier_outputs(session_id):
-    """A new upload resets the analysis state, but the results made so far are the visitor's files:
-    keep them (listed in the Files tab as earlier results) instead of deleting them."""
-    out = get_output_dir()
-    try:
-        has_files = any(files for _, _, files in os.walk(out))
-    except OSError:
-        has_files = False
-    registry = os.path.join(SESSIONS_ROOT, session_id, ".provenance.json")
-    if has_files:  # make sure every result is stamped with the dataset it came from before it is moved aside
-        sfiles.stamp_sources(sfiles.scan(out, sfiles.PRODUCED), registry,
-                             os.path.basename(_ACTIVE_FILE.get(session_id, "")))
-    if has_files:
-        dest = os.path.join(SESSIONS_ROOT, session_id, "earlier_outputs", time.strftime("%H%M%S"))
-        n = 2
-        while os.path.exists(dest):
-            dest = f"{dest}_{n}"
-            n += 1
-        shutil.copytree(out, dest, ignore=shutil.ignore_patterns("*.zip"))
-        sfiles.carry_sources(out, dest, registry)
-
-
 def _unique_path(folder, name):
     """folder/name, or folder/name_2, name_3, ... when that is taken, so uploads never overwrite each other."""
     stem, ext = os.path.splitext(name)
@@ -1099,183 +950,138 @@ def _unique_path(folder, name):
     return path
 
 
+def _upload_response(session_id, message=None, map_html=None, coordinates=None):
+    skipped = gr.skip()
+    if coordinates:
+        headers, lon_col, lat_col = coordinates
+        x = gr.update(choices=headers, value=lon_col, visible=True)
+        y = gr.update(choices=headers, value=lat_col, visible=True)
+        settings = gr.update(visible=True)
+    else:
+        x = y = skipped
+        settings = gr.update(visible=False) if map_html else skipped
+    download = gr.update(value=None, visible=False) if map_html else skipped
+    return ([{"role": "assistant", "content": message}] if message else [],
+            x, y, settings, map_html or skipped, skipped, skipped, skipped,
+            skipped, download, session_id)
+
+
+def _standardize_upload(frame, lon_col, lat_col):
+    from schema_detect import detect_id_column, detect_timestamp_column
+    frame = frame.copy()
+    frame["longitude"] = pd.to_numeric(frame[lon_col])
+    frame["latitude"] = pd.to_numeric(frame[lat_col])
+    src_id, src_ts = detect_id_column(frame), detect_timestamp_column(frame)
+    standardized, _ = detect_and_standardize(frame)
+    standardized, _ = _ensure_default_animal_id(standardized)
+    id_note = src_id or f"not detected; using {_DEFAULT_ANIMAL_ID} for all rows"
+    ts_note = src_ts or "not detected"
+    message = (
+        "CSV uploaded. Latitude and longitude detected.\n\n"
+        f"Detected schema:\n• **Longitude**: `{lon_col}`\n• **Latitude**: `{lat_col}`\n"
+        f"• **ID column**: `{id_note}`\n• **Timestamp column**: `{ts_note}`.\n\n"
+        "Your track is ready. Open Map to inspect the fixes, or ask for step lengths or a home range."
+    )
+    if not src_ts:
+        message += ' If your data has a time column, say “Timestamp column is <your_col>” or “no timestamp”.'
+    return standardized, message
+
+
+def _geographic_columns(frame):
+    columns = {str(name).strip().casefold(): name for name in frame.columns}
+    longitude = [columns[name] for name in ("longitude", "lon", "lng", "long") if name in columns]
+    latitude = [columns[name] for name in ("latitude", "lat") if name in columns]
+    # Multiple candidates are ambiguous. Easting/northing and bare X/Y require explicit mapping.
+    lon_col = longitude[0] if len(longitude) == 1 else None
+    lat_col = latitude[0] if len(latitude) == 1 else None
+    if lon_col is not None and lat_col is not None and not looks_invalid_latlon(frame, lat_col, lon_col):
+        return lon_col, lat_col, True
+    return lon_col, lat_col, False
+
+
+def _commit_upload(sid, workspace, ticket, source, dataframe, map_html, *, pending=None):
+    with workspace.lock:
+        if workspace.expired or ticket != workspace.upload_ticket or (pending and workspace.pending is not pending):
+            return None
+        upload_dir = Path(SESSIONS_ROOT) / sid / "uploads"
+        upload_dir.mkdir(parents=True, exist_ok=True)
+        filename = Path(_unique_path(upload_dir, Path(source).name)).resolve()
+        dataset = Dataset(filename, dataframe, map_html)
+        dataset.preview = _dataset_map(map_html, dataset)
+        version_root = Path(SESSIONS_ROOT) / sid / "datasets" / dataset.id
+        version_root.mkdir(parents=True)
+        try:
+            shutil.copyfile(source, filename)
+            dataframe.to_csv(version_root / "_spatchat_cached_df.csv", index=False)
+        except (OSError, ValueError):
+            filename.unlink(missing_ok=True)
+            shutil.rmtree(version_root, ignore_errors=True)
+            raise
+        workspace.datasets[dataset.id] = dataset
+        workspace.activate(dataset)
+        workspace.pending = None
+        if pending is not None:
+            pending.source.unlink(missing_ok=True)
+            pending.source.parent.rmdir()
+        _ACTIVE_FILE[sid] = str(filename)
+        _activate_session(sid)
+    return dataset
+
+
 def handle_upload_initial(file, session_id):
-    session_id = _activate_session(session_id)
-    _stash_earlier_outputs(session_id)
-    clear_all_results()
-
-    upload_dir = os.path.join(SESSIONS_ROOT, session_id, "uploads")
-    os.makedirs(upload_dir, exist_ok=True)
-    filename = _unique_path(upload_dir, os.path.basename(file))
-    shutil.copy(file, filename)
-    _ACTIVE_FILE[session_id] = os.path.abspath(filename)
-
+    sid = _activate_session(session_id)
+    workspace = _workspace(sid)
+    ticket = workspace.begin_upload()
     try:
-        df = pd.read_csv(filename)
-        set_cached_df(df)
-        set_cached_headers(list(df.columns))
-        _remember_dataset_session(session_id)
-        _persist_session_dataframe(session_id, df)
-    except Exception as e:
-        print(f"[upload] failed to read CSV: {e}", file=sys.stderr)
-        return [
-            [],
-            gr.update(visible=False),
-            gr.update(visible=False),
-            gr.update(visible=False),
-            render_empty_map(),
-            gr.update(visible=False),
-            gr.update(visible=False),
-            gr.update(visible=False),
-            gr.update(visible=False),
-            gr.update(visible=False),
-            session_id,
-        ]
-
-    pending = _pending_questions(session_id)
-    for k in pending:
-        pending[k] = False
-
-    cached_headers = get_cached_headers()
-    lower_cols = [c.lower() for c in cached_headers]
-
-    found_x = found_y = None
-    latlon_guess = None
-    try:
-        guess = looks_like_latlon(get_cached_df(), cached_headers)
-        if isinstance(guess, tuple) and len(guess) == 3:
-            latlon_guess, found_x, found_y = guess
-    except Exception:
-        pass
-
-    if "latitude" in lower_cols and "longitude" in lower_cols:
-        lat_col = cached_headers[lower_cols.index("latitude")]
-        lon_col = cached_headers[lower_cols.index("longitude")]
-
-        if looks_invalid_latlon(get_cached_df(), lat_col, lon_col):
-            return [[{"role": "assistant", "content":
+        frame = pd.read_csv(file)
+        if frame.empty:
+            raise ValueError("empty track")
+        lon_col, lat_col, geographic = _geographic_columns(frame)
+        if geographic:
+            dataframe, message = _standardize_upload(frame, lon_col, lat_col)
+            map_html = build_preview_map(dataframe)
+        else:
+            pending_root = Path(SESSIONS_ROOT) / sid / ".pending" / str(ticket)
+            staged = pending_root / Path(file).name
+            with workspace.lock:
+                if workspace.expired or ticket != workspace.upload_ticket:
+                    return _upload_response(sid)
+                pending_root.mkdir(parents=True, exist_ok=True)
+                shutil.copyfile(file, staged)
+                workspace.pending = PendingUpload(ticket, staged, frame)
+            return _upload_response(
+                sid,
                 "CSV uploaded. Your coordinates do not appear to be latitude/longitude. "
-                "Please specify X (easting), Y (northing), and the CRS/UTM zone below "
-                "(e.g., 'UTM 10T' or 'EPSG:32610')."}],
-                gr.update(choices=cached_headers, value=lon_col, visible=True),
-                gr.update(choices=cached_headers, value=lat_col, visible=True),
-                gr.update(visible=True),
-                render_empty_map(),
-                gr.update(visible=True), gr.update(visible=True), gr.update(visible=True),
-                gr.update(visible=True), gr.update(visible=False), session_id]
-
-        df0 = get_cached_df().copy()
-        df0["longitude"] = df0[lon_col]
-        df0["latitude"] = df0[lat_col]
-
-        from schema_detect import detect_id_column, detect_timestamp_column, ID_COL, TS_COL
-        src_id = detect_id_column(df0)
-        src_ts = detect_timestamp_column(df0)
-
-        df1, _ = detect_and_standardize(df0)
-        df1, single_id_assumed = _ensure_default_animal_id(df1)
-        set_cached_df(df1)
-        _remember_dataset_session(session_id)
-        _persist_session_dataframe(session_id, df1)
-        map_html = build_preview_map(df1)
-
-        id_found = (ID_COL in df1.columns)
-        ts_found = (TS_COL in df1.columns)
-        id_note = f"• **ID column**: `{src_id}`" if src_id else f"• **ID column**: `not detected`; using `{_DEFAULT_ANIMAL_ID}` for all rows"
-        ts_note = f"• **Timestamp column**: `{src_ts}`" if src_ts else "• **Timestamp column**: `not detected`"
-
-        tips = []
-        if not id_found and not single_id_assumed:
-            tips.append("If your data has one, say: **“ID column is <your_col>”** or **“no id”**.")
-        if not ts_found:
-            tips.append("If your data has one, say: **“Timestamp column is <your_col>”** or **“no timestamp”**.")
-
-        msg = (
-            "CSV uploaded. Latitude and longitude detected.\n\n"
-            "Detected schema:\n"
-            f"• **Longitude**: `{lon_col}`\n"
-            f"• **Latitude**: `{lat_col}`\n"
-            f"{id_note}\n"
-            f"{ts_note}\n\n"
-        )
-        if tips:
-            msg += "You can correct me in chat:\n" + "\n".join(f"  - {t}" for t in tips) + "\n\n"
-        msg += _home_range_help()
-
-        return [[{"role": "assistant", "content": msg}],
-                gr.update(visible=False), gr.update(visible=False), gr.update(visible=False),
-                map_html,
-                gr.update(visible=False), gr.update(visible=False), gr.update(visible=False),
-                gr.update(visible=False), gr.update(visible=False), session_id]
-
-    if latlon_guess:
-        df = get_cached_df()
-        df0 = df.copy()
-        df0["longitude"] = df0[found_x] if latlon_guess == "lonlat" else df0[found_y]
-        df0["latitude"] = df0[found_y] if latlon_guess == "lonlat" else df0[found_x]
-
-        from schema_detect import detect_id_column, detect_timestamp_column, ID_COL, TS_COL
-        src_id = detect_id_column(df0)
-        src_ts = detect_timestamp_column(df0)
-
-        df1, _ = detect_and_standardize(df0)
-        df1, single_id_assumed = _ensure_default_animal_id(df1)
-        set_cached_df(df1)
-        _remember_dataset_session(session_id)
-        _persist_session_dataframe(session_id, df1)
-        map_html = build_preview_map(df1)
-
-        id_found = (ID_COL in df1.columns)
-        ts_found = (TS_COL in df1.columns)
-        id_note = f"• **ID column**: `{src_id}`" if src_id else f"• **ID column**: `not detected`; using `{_DEFAULT_ANIMAL_ID}` for all rows"
-        ts_note = f"• **Timestamp column**: `{src_ts}`" if src_ts else "• **Timestamp column**: `not detected`"
-
-        tips = []
-        if not id_found and not single_id_assumed:
-            tips.append("If your data has one, say: **“ID column is <your_col>”** or **“no id”**.")
-        if not ts_found:
-            tips.append("If your data has one, say: **“Timestamp column is <your_col>”** or **“no timestamp”**.")
-
-        msg = (
-            f"CSV uploaded. `{found_x}`/`{found_y}` interpreted as longitude/latitude.\n\n"
-            "Detected schema:\n"
-            f"• **Longitude** source: `{found_x if latlon_guess == 'lonlat' else found_y}`\n"
-            f"• **Latitude** source: `{found_y if latlon_guess == 'lonlat' else found_x}`\n"
-            f"{id_note}\n"
-            f"{ts_note}\n\n"
-        )
-        if tips:
-            msg += "You can correct me in chat:\n" + "\n".join(f"  - {t}" for t in tips) + "\n\n"
-        msg += _home_range_help()
-
-        return [[{"role": "assistant", "content": msg}],
-                gr.update(visible=False), gr.update(visible=False), gr.update(visible=False),
-                map_html,
-                gr.update(visible=False), gr.update(visible=False), gr.update(visible=False),
-                gr.update(visible=False), gr.update(visible=False), session_id]
-
-    return [[{"role": "assistant", "content":
-        "CSV uploaded. Your coordinates do not appear to be latitude/longitude. "
-        "Please specify X (easting), Y (northing), and the CRS/UTM zone below."}],
-        gr.update(choices=cached_headers, value=found_x, visible=True),
-        gr.update(choices=cached_headers, value=found_y, visible=True),
-        gr.update(visible=True),
-        render_empty_map(),
-        gr.update(visible=True), gr.update(visible=True), gr.update(visible=True),
-        gr.update(visible=True), gr.update(visible=False), session_id]
+                "Choose the X (longitude or easting) and Y (latitude or northing) columns. "
+                "For projected data, enter the CRS or UTM zone. "
+                "The previous track stays active until this file is confirmed.",
+                coordinates=(list(frame.columns), lon_col, lat_col),
+            )
+        dataset = _commit_upload(sid, workspace, ticket, file, dataframe, map_html)
+        if dataset:
+            return _upload_response(sid, message, dataset.preview)
+        return _upload_response(sid)
+    except (OSError, ValueError, TypeError, pd.errors.ParserError):
+        with workspace.lock:
+            if workspace.expired or ticket != workspace.upload_ticket:
+                return _upload_response(sid)
+            previous = workspace.active
+        retained = f" **{previous.path.name}** and its results are still active." if previous else ""
+        return _upload_response(sid, "I couldn’t read this CSV. Check the header and rows, then upload it again." + retained)
 
 
 def handle_upload_confirm(x_col, y_col, crs_text, session_id):
-    _activate_session(session_id)
-    df = get_cached_df()
-    if df is None:
-        return "<p>No data loaded. Please upload a CSV first.</p>"
-    df = df.copy()
+    sid = _activate_session(session_id)
+    workspace = _workspace(sid)
+    pending = workspace.pending
+    if pending is None:
+        return "<p>No track is waiting for coordinate settings.</p>"
+    df = pending.frame.copy()
 
     if x_col not in df.columns or y_col not in df.columns:
         return "<p>Selected coordinate columns not found in data.</p>"
 
-    if x_col.lower() in ["longitude", "lon"] and y_col.lower() in ["latitude", "lat"]:
+    if not str(crs_text or "").strip():
         try:
             lon_ok = df[x_col].astype(float).between(-180, 180).all()
             lat_ok = df[y_col].astype(float).between(-90, 90).all()
@@ -1286,54 +1092,59 @@ def handle_upload_confirm(x_col, y_col, crs_text, session_id):
             df["longitude"] = df[x_col]
             df["latitude"] = df[y_col]
         else:
-            if not str(crs_text).strip():
-                return "<p>Your columns are named lon/lat but values are not geographic. Please enter a CRS (e.g., 'UTM 10T' or 'EPSG:32610').</p>"
-            try:
-                epsg = parse_crs_input(crs_text)
-                from pyproj import Transformer
-                transformer = Transformer.from_crs(epsg, 4326, always_xy=True)
-                df["longitude"], df["latitude"] = transformer.transform(df[x_col].values, df[y_col].values)
-            except Exception as e:
-                return f"<p>Failed to convert coordinates: {e}</p>"
+            return "<p>Enter a CRS or UTM zone for projected coordinates.</p>"
     else:
-        if not str(crs_text).strip():
-            return "<p>Please enter a CRS or UTM zone before confirming (e.g., 'UTM 10T' or 'EPSG:32610').</p>"
         try:
             epsg = parse_crs_input(crs_text)
             from pyproj import Transformer
             transformer = Transformer.from_crs(epsg, 4326, always_xy=True)
-            df["longitude"], df["latitude"] = transformer.transform(df[x_col].values, df[y_col].values)
+            df["longitude"], df["latitude"] = transformer.transform(df[x_col].values, df[y_col].values, errcheck=True)
         except Exception as e:
-            return f"<p>Failed to convert coordinates: {e}</p>"
+            return f"<p>Failed to convert coordinates: {html.escape(str(e))}</p>"
+
+    if not (df["longitude"].astype(float).between(-180, 180).all()
+            and df["latitude"].astype(float).between(-90, 90).all()):
+        return "<p>The converted coordinates must be valid WGS84 longitudes and latitudes.</p>"
 
     df, _ = detect_and_standardize(df)
     df, _ = _ensure_default_animal_id(df)
-    set_cached_df(df)
-    _remember_dataset_session(session_id)
-    _persist_session_dataframe(session_id, df)
-    return build_preview_map(df)
+    map_html = build_preview_map(df)
+    dataset = _commit_upload(sid, workspace, pending.ticket, pending.source, df, map_html, pending=pending)
+    if not dataset:
+        return "<p>A newer upload is already being checked.</p>"
+    return dataset.preview
 
 
 def confirm_and_hint(x_col, y_col, crs_text, chat_history, session_id):
     session_id = _activate_session(session_id)
+    workspace = _workspace(session_id)
+    history, generation, _, _ = _chat_envelope(chat_history)
+    with workspace.lock:
+        generation = workspace.conversation if generation is None else generation
+        turn = workspace.begin_turn(generation)
     map_html = handle_upload_confirm(x_col, y_col, crs_text, session_id)
-    guidance = _home_range_help()
-    chat = list(chat_history)
-    chat.append({"role": "assistant", "content": guidance})
+    guidance = ("Coordinates are ready. Open Map to check the track before running an analysis."
+                if map_html.startswith('<span hidden data-track-summary')
+                else "I couldn’t place these coordinates. Check the X and Y columns and CRS, then try again.")
+    with workspace.lock:
+        chat = ([*history, {"role": "assistant", "content": guidance}]
+                if workspace.is_current_turn(generation, turn) else gr.skip())
     return map_html, chat, session_id
 
 
 MAX_UPLOAD_MB = 20
 _DATASHEET_MAX_ROWS = 500
-_NEXT_TAB: dict[str, str] = {}
 _DATA_TAB_RE = re.compile(
-    r"\b(analy[sz]e|summari[sz]e|describe|show|view|see|display|preview|look at|open)\b.*\b(data|dataset|datasheet|table|rows|columns|csv)\b"
+    r"\b(analy[sz]e|summari[sz]e|describe|show|view|see|display|preview|look at|open)\b.*\b(data|dataset|datasheet|table|rows|columns|csv|files?)\b"
     r"|\b(datasheet|data ?frame|data preview)\b",
     re.IGNORECASE,
 )
 
 
 _PLOT_TAB_RE = re.compile(r"\b(plots?|figures?|charts?|graphs?|histograms?|variograms?)\b", re.IGNORECASE)
+_NAVIGATION_ONLY_RE = re.compile(
+    r"(?:(?:please )?(?:show|view|open|display) (?:the )?)?(plots|files)[.! ]*", re.IGNORECASE
+)
 
 _EMPTY_DATA_HTML = (
     '<div class="spatchat-empty-state"><svg width="44" height="44" viewBox="0 0 24 24" fill="none" stroke="currentColor" '
@@ -1374,102 +1185,103 @@ def _datasheet_update(session_id):
     return _datasheet_df_updates(get_cached_df())
 
 
-# ---- dataset library: every uploaded dataset keeps its own map, plots and table ----
-def _new_library() -> dict:
-    return {"items": [], "active": None}
+def _dataset_map(map_html, dataset):
+    return f'{map_html}<span hidden data-movement-dataset="{dataset.id}"></span>'
 
 
-def _dataset_selector_update(library: dict):
-    items = library.get("items") or []
-    return gr.update(
-        choices=[(it["name"], it["id"]) for it in items],
-        value=library.get("active"),
-        visible=False,  # no dataset dropdown: the map legend shows and toggles what is on the map
-    )
+def _preview_dataset(session_id, path, dataset_id=None):
+    if not path:
+        return None
+    workspace = _workspace(_activate_session(session_id))
+    with workspace.lock:
+        if dataset_id is not None:
+            item = workspace.datasets.get(dataset_id)
+            return item if item and not item.retired and str(item.path) == path else None
+        if workspace.active and str(workspace.active.path) == path:
+            return workspace.active
+        return next((item for item in reversed(workspace.datasets.values())
+                     if not item.retired and str(item.path) == path), None)
 
 
-def _register_dataset(label, session_id, library, figure_state, map_html):
-    library = dict(library or _new_library())
-    items = list(library.get("items") or [])
-    _activate_session(session_id)
-    df = get_cached_df()
-    if df is None or any(it.get("ref") is df for it in items):
-        library["items"] = items
-        return library, _dataset_selector_update(library)
-    base = os.path.basename(str(label or "Dataset")) or "Dataset"
-    name, n = base, 2
-    existing = {it["name"] for it in items}
-    while name in existing:
-        name = f"{base} ({n})"
-        n += 1
-    item = {
-        "id": uuid.uuid4().hex[:8],
-        "name": name,
-        "df": df,
-        "ref": df,
-        "figures": list(figure_state or []),
-        "map_html": map_html,
-    }
-    items.append(item)
-    library["items"] = items
-    library["active"] = item["id"]
-    return library, _dataset_selector_update(library)
+def _open_movement_file(paths, session_id, evt: gr.SelectData):
+    try:
+        index = evt.index[0] if isinstance(evt.index, (list, tuple)) else int(evt.index)
+        selection = (paths or [])[index]
+    except (TypeError, IndexError, ValueError):
+        return (gr.skip(),) * 6
+    path = sfiles.Panel.file_path(selection)
+    dataset_id = selection.get("dataset") if isinstance(selection, dict) else None
+    dataset = _preview_dataset(session_id, path, dataset_id)
+    workspace = _workspace(_activate_session(session_id))
+    if dataset is None:
+        with workspace.lock:
+            dataset = next((item for item in workspace.datasets.values() if not item.retired and (
+                (item.publication and item.publication.archive and Path(path) == Path(item.publication.archive).resolve())
+                or any(Path(path).is_relative_to(run.root.resolve()) for run in item.runs.values())
+            )), None)
+    return (*files_panel.open_file(gr, paths, evt), dataset.id if dataset else None,
+            gr.update(visible=bool(dataset and dataset is not workspace.active)),
+            gr.update(value="raw", visible=bool(dataset and str(dataset.path) == path)))
 
 
-def _sync_active_dataset(session_id, library, figure_state, map_html):
-    library = dict(library or _new_library())
-    items = list(library.get("items") or [])
-    _activate_session(session_id)
-    df = get_cached_df()
-    for idx, it in enumerate(items):
-        if it["id"] == library.get("active"):
-            it = dict(it)
-            if df is not None:
-                it["df"] = df
-                it["ref"] = df
-            it["figures"] = list(figure_state or [])
-            if isinstance(map_html, str) and map_html:
-                it["map_html"] = map_html
-            items[idx] = it
-    library["items"] = items
-    return library
+def _preview_dataset_format(mode, dataset_id, session_id):
+    workspace = _workspace(_activate_session(session_id))
+    item = workspace.datasets.get(dataset_id)
+    if not item or item.retired:
+        return (gr.skip(),) * 3
+    if mode == "raw":
+        return files_panel.preview_updates(gr, *sfiles.preview(str(item.path)))
+    head = f'<div class="spatchat-files-preview-head"><b>{html.escape(item.path.name)}</b> · Standardized</div>'
+    sheet = _datasheet_safe(item.frame.head(sfiles.PREVIEW_ROWS))
+    return files_panel.preview_updates(gr, head, sheet, None)
 
 
-def _switch_dataset(selected_id, library, session_id, chat_history):
-    library = dict(library or _new_library())
-    item = next((it for it in library.get("items") or [] if it["id"] == selected_id), None)
-    if item is None:
-        return (gr.skip(),) * 7 + (library,)
-    _activate_session(session_id)
-    df = item["df"]
-    set_cached_df(df)
-    set_cached_headers(list(df.columns))
-    _remember_dataset_session(session_id)
-    _persist_session_dataframe(session_id, df)
-    library["active"] = item["id"]
-    figures = list(item.get("figures") or [])
-    chat = list(chat_history or []) + [{"role": "assistant", "content": f"Switched to **{item['name']}**. Its map, plots and table are shown on the right."}]
-    sheet, sheet_empty = _datasheet_df_updates(df)
-    return (
-        chat,
-        item.get("map_html") or render_empty_map(),
-        _render_figure_viewer(figures),
-        figures,
-        sheet,
-        sheet_empty,
-        _select_tab("map"),
-        library,
-    )
+def _activate_dataset_from_files(dataset_id, session_id, chat_history):
+    sid = _activate_session(session_id)
+    workspace = _workspace(sid)
+    with workspace.lock:
+        dataset = workspace.datasets.get(dataset_id)
+        if dataset is None or dataset.retired or not dataset.path.is_file():
+            return (gr.skip(),) * 9
+        workspace.activate(dataset)
+        _ACTIVE_FILE[sid] = str(dataset.path)
+        _activate_session(sid)
+        set_cached_df(dataset.frame)
+        set_cached_headers(list(dataset.frame.columns))
+        map_html, figures, download = _published_result(dataset)
+        sheet, sheet_empty = _datasheet_df_updates(dataset.frame)
+        return (gr.skip(), map_html, _render_figure_viewer(figures), figures, sheet, sheet_empty,
+                download, gr.update(visible=False), sid)
+
+
+def _published_result(dataset, *, cumulative=True):
+    result = (dataset.publication or dataset.result) if cumulative else dataset.result
+    archive = result.archive if result and result.archive and Path(result.archive).is_file() else None
+    map_html = result.map_html if result else dataset.preview
+    if archive:
+        map_html += f'<span hidden data-movement-result="{dataset.current_run}" data-publication="{result.id}"></span>'
+    return map_html, result.figures if result else [], gr.update(value=archive, visible=bool(archive))
+
+
+def _historical_archive(run_id, session_id):
+    workspace = _workspace(_activate_session(session_id))
+    with workspace.lock:
+        for dataset in workspace.datasets.values():
+            run = dataset.runs.get(run_id)
+            if run and run.archive and Path(run.archive).is_file():
+                name = html.escape(dataset.path.name)
+                return (f"<p>Saved result for <strong>{name}</strong> · run {run.id[:8]}</p>",
+                        gr.update(value=run.archive, visible=True))
+    return "<p>This saved result is unavailable.</p>", gr.update(value=None, visible=False)
 
 
 def _move_files_entries(session_id):
     """(uploaded, produced) file entries for the Files tab."""
     sid = _activate_session(session_id)
-    root = os.path.join(SESSIONS_ROOT, sid)
-    active = _ACTIVE_FILE.get(sid, "")
-
-    def up_note(path):
-        return "Movement data" + (" (active)" if os.path.abspath(path) == active else " (earlier upload)")
+    workspace = _workspace(sid)
+    with workspace.lock:
+        active_dataset = workspace.active
+        entries = [(item, tuple(item.runs.values()), item.current_run) for item in workspace.datasets.values()]
 
     def out_note(path):
         low = path.lower()
@@ -1485,60 +1297,97 @@ def _move_files_entries(session_id):
             return "Reproducible script" if "reproduce" in low or low.endswith(".py.txt") else "Notes"
         return {".png": "Plot", ".csv": "Table"}.get(os.path.splitext(low)[1], "")
 
-    def earlier_note(path):
-        return "Earlier result" + (f" ({out_note(path)})" if out_note(path) else "")
-
-    uploaded = sfiles.scan(os.path.join(root, "uploads"), sfiles.UPLOADED, note_for=up_note)
-    produced = (sfiles.scan(os.path.join(root, "outputs"), sfiles.PRODUCED, note_for=out_note)
-                + sfiles.scan(os.path.join(root, "earlier_outputs"), sfiles.PRODUCED, note_for=earlier_note))
-    sfiles.stamp_sources(produced, os.path.join(root, ".provenance.json"), os.path.basename(active))
+    uploaded = []
+    revisions = {}
+    for dataset, _, _ in entries:
+        if dataset.retired or not dataset.path.is_file():
+            continue
+        revision = revisions.get(dataset.path, 0) + 1
+        revisions[dataset.path] = revision
+        status = "Active" if dataset is active_dataset else "Earlier"
+        item = sfiles.entry(str(dataset.path), sfiles.UPLOADED, f"{status} dataset · version {revision}")
+        item.update(dataset=dataset.id, origin=f"Uploaded · {status.lower()} · v{revision}")
+        uploaded.append(item)
+    uploaded.reverse()
+    produced = []
+    for dataset, runs, current_run in reversed(entries):
+        publication = dataset.publication
+        if publication and publication.archive and Path(publication.archive).is_file():
+            item = sfiles.entry(publication.archive, sfiles.PRODUCED, "Cumulative results")
+            item.update(source=dataset.path.name, run=f"{publication.id[:8]} · all results",
+                        current=dataset is active_dataset, dataset=dataset.id)
+            produced.append(item)
+        for run in sorted(runs, key=lambda item: item.sequence, reverse=True):
+            current = dataset is active_dataset and run.id == current_run
+            for item in sfiles.scan(str(run.root), sfiles.PRODUCED, note_for=out_note,
+                                    skip_dirs=("ctmm_py", "methods"),
+                                    skip_names=("storage.py", "movement_science.py", "__init__.py", "_shared.py"),
+                                    file_filter=sfiles.is_result_file):
+                item["source"] = dataset.path.name
+                item["run"] = run.id[:8]
+                if not current:
+                    item["note"] = f"Earlier result ({item['note']})"
+                item["current"] = current
+                produced.append(item)
     return uploaded, produced
 
 
-def _move_files_views(session_id, open_active=False):
-    uploaded, produced = _move_files_entries(session_id)
+def _files_signature(workspace):
+    return (workspace.activation, tuple(
+        (item.id, tuple(item.runs)) for item in workspace.datasets.values()
+    ))
+
+
+def _move_files_views(session_id, open_active=False, changed_only=False):
     sid = _activate_session(session_id)
-    active = _ACTIVE_FILE.get(sid)
-    return files_panel.updates(gr, uploaded, produced,
-                               preview_path=active if (open_active and active and os.path.isfile(active)) else None)
+    workspace = _workspace(sid)
+    with workspace.lock:
+        signature = _files_signature(workspace)
+        if changed_only and signature == workspace.files_signature:
+            return (gr.skip(),) * len(files_panel.outputs)
+        uploaded, produced = _move_files_entries(sid)
+        active = _ACTIVE_FILE.get(sid)
+        result = files_panel.updates(gr, uploaded, produced,
+                                     preview_path=active if (open_active and active and os.path.isfile(active)) else None)
+        workspace.files_signature = signature
+        return result
 
 
 def _move_files_views_open(session_id):
     return _move_files_views(session_id, open_active=True)
 
 
-def _move_files_remove(rows, paths, chat_history, session_id, library):
-    """Delete the ticked files. Removing the dataset's file unloads the dataset (and its cached copy)."""
+def _move_files_remove(rows, paths, chat_history, session_id):
     sid = _activate_session(session_id)
+    workspace = _workspace(sid)
     root = os.path.join(SESSIONS_ROOT, sid)
-    removed, problems = sfiles.remove_paths(files_panel.ticked(rows, paths), [root])
-    gone = {os.path.abspath(p) for p in removed}
-    chat = list(chat_history or [])
-    library = dict(library or _new_library())
-    map_html = fig_html = fig_state = sheet = sheet_empty = download = gr.skip()
-    selector = gr.skip()
-    if gone and _ACTIVE_FILE.get(sid) and os.path.abspath(_ACTIVE_FILE[sid]) in gone:
-        df = get_cached_df()
-        set_cached_df(None)
-        set_cached_headers([])
-        _ACTIVE_FILE.pop(sid, None)
-        try:
-            os.remove(_session_dataframe_path(sid))  # or it would be restored on the next message
-        except OSError:
-            pass
-        library["items"] = [it for it in (library.get("items") or []) if it.get("ref") is not df]
-        library["active"] = None
-        selector = _dataset_selector_update(library)
-        clear_all_results()
-        map_html, fig_html, fig_state = render_empty_map(), _render_figure_viewer([]), []
-        sheet, sheet_empty = _datasheet_df_updates(None)
-        download = gr.update(value=None, visible=False)
-        chat.append({"role": "assistant", "content": sfiles.removal_message(removed) + ". No dataset is loaded now."})
-    elif gone:
-        chat.append({"role": "assistant", "content": sfiles.removal_message(removed)})
-    return (*files_panel.updates(gr, *_move_files_entries(sid), message=sfiles.removal_message(removed),
-                                 problems=problems, reset_preview=bool(removed)),
-            chat, map_html, fig_html, fig_state, sheet, sheet_empty, library, selector, download)
+    with workspace.lock:
+        removed, problems = sfiles.remove_paths(files_panel.ticked(rows, paths), [root])
+        gone = set(map(os.path.abspath, removed))
+        map_html = fig_html = fig_state = sheet = sheet_empty = download = gr.skip()
+        for dataset in workspace.datasets.values():
+            if str(dataset.path) in gone:
+                dataset.retired = True
+        active = workspace.active
+        if active and active.retired:
+            workspace.activate(None)
+            _ACTIVE_FILE.pop(sid, None)
+            _activate_session(sid)
+            set_cached_df(None)
+            set_cached_headers([])
+            Path(_session_dataframe_path(sid)).unlink(missing_ok=True)
+            map_html, fig_html, fig_state = render_empty_map(), _render_figure_viewer([]), []
+            sheet, sheet_empty = _datasheet_df_updates(None)
+            download = gr.update(value=None, visible=False)
+        elif active and (active.publication or active.result):
+            visible_result = active.publication or active.result
+            if visible_result.archive and os.path.abspath(visible_result.archive) in gone:
+                map_html, _, download = _published_result(active)
+        message = sfiles.removal_message(removed)
+        files = files_panel.updates(gr, *_move_files_entries(sid), message=message,
+                                    problems=problems, reset_preview=bool(removed))
+    return (*files, gr.skip(), map_html, fig_html, fig_state, sheet, sheet_empty, download,
+            None, gr.update(visible=False), gr.update(visible=False))
 
 
 def _move_files_download(rows, paths, session_id):
@@ -1548,7 +1397,8 @@ def _move_files_download(rows, paths, session_id):
 
 def _chip_js(text: str) -> str:
     return (
-        "() => { const ta = document.querySelector('#spatchat-user-input textarea, #spatchat-user-input input');"
+        "() => { if (window.spatchatMovement?.prefill(" + json.dumps(text) + ")) return;"
+        " const ta = document.querySelector('#spatchat-user-input textarea, #spatchat-user-input input');"
         " if (!ta) return; ta.focus(); ta.value = " + json.dumps(text) + ";"
         " ta.dispatchEvent(new Event('input', { bubbles: true }));"
         " setTimeout(() => { const b = document.querySelector('#spatchat-send-btn'); if (b) b.click(); }, 80); }"
@@ -1569,32 +1419,47 @@ def _select_tab(name: str):
 
 
 def _consume_next_tab(session_id):
-    tab = _NEXT_TAB.pop(session_id or "", None)
-    return _select_tab(tab) if tab else gr.skip()
+    workspace = _workspace(_activate_session(session_id))
+    with workspace.lock:
+        request = workspace.next_tab
+        workspace.next_tab = None
+    if not request:
+        return gr.skip(), gr.skip()
+    tab, mobile = request
+    navigation = f'<span data-requested-view="{tab.title()}" data-request="{uuid.uuid4().hex}"></span>'
+    return (gr.skip(), navigation) if mobile else (_select_tab(tab), gr.skip())
 
 
 def _handle_upload_initial_ui(file, chat_history, session_id, figure_state):
+    sid = _activate_session(session_id)
+    workspace = _workspace(sid)
+    history, generation, _, _ = _chat_envelope(chat_history)
+    generation = workspace.conversation if generation is None else generation
+    turn = workspace.begin_turn(generation)
     try:
         too_big = file is not None and os.path.getsize(file) > MAX_UPLOAD_MB * 1024 * 1024
     except OSError:
         too_big = False
     if too_big:
-        next_chat = list(chat_history or []) + [{"role": "assistant", "content": f"That file is too large. Please upload a CSV under {MAX_UPLOAD_MB} MB."}]
-        return (next_chat, *([gr.skip()] * 13))
+        chat = [*history, {"role": "assistant", "content": f"Upload a CSV under {MAX_UPLOAD_MB} MB."}]
+        return (chat if workspace.is_current_turn(generation, turn) else gr.skip(), *([gr.skip()] * 9))
     started = time.perf_counter()
-    result = handle_upload_initial(file, session_id)
-    map_value = result[4] if len(result) > 4 else None
+    result = handle_upload_initial(file, sid)
+    map_value = result[4]
     print(
         f"[move upload] {os.path.basename(str(file))}: handler {time.perf_counter() - started:.1f}s, "
         f"map page {(len(map_value) / 1e6 if isinstance(map_value, str) else 0):.1f} MB",
         flush=True,
     )
-    empty_figures = []
-    next_chat = list(chat_history or [])
-    uploaded_chat = list(result[0] or [])
-    if uploaded_chat:
-        next_chat.extend(uploaded_chat)
-    return (next_chat, gr.update(value=""), *result[1:], _render_figure_viewer(empty_figures), empty_figures)
+    uploaded_chat = result[0]
+    if not uploaded_chat:
+        return (gr.skip(),) * 7 + (sid, gr.skip(), gr.skip())
+    _, x, y, show_coordinates, map_html, _, _, _, _, download, _ = result
+    accepted = isinstance(map_html, str)
+    heading = '<h2 class="coordinate-heading">Coordinate settings</h2>' if show_coordinates.get("visible") else ""
+    chat = history + uploaded_chat if workspace.is_current_turn(generation, turn) else gr.skip()
+    return (chat, gr.update(value=""), heading, x, y, map_html, download, sid,
+            _render_figure_viewer([]) if accepted else gr.skip(), [] if accepted else gr.skip())
 
 
 _SAMPLE_DATA_PATH = os.path.join(os.path.dirname(os.path.abspath(__file__)), "sample_data", "demo_movement.csv")
@@ -1606,49 +1471,122 @@ def _load_sample_data_ui(chat_history, session_id, figure_state):
 
 def _confirm_and_hint_ui(x_col, y_col, crs_text, chat_history, session_id):
     map_html, chat, session_id = confirm_and_hint(x_col, y_col, crs_text, chat_history, session_id)
-    return map_html, chat, gr.update(value=""), session_id
+    if not map_html.startswith('<span hidden data-track-summary'):
+        return chat, gr.update(value=""), gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), session_id, gr.skip(), gr.skip()
+    return (chat, gr.update(value=""), "", gr.skip(), gr.skip(), map_html,
+            gr.update(value=None, visible=False), session_id, _render_figure_viewer([]), [])
+
+
+
+def _confirm_coordinates_api(x_col, y_col, crs_text, chat_history, session_id):
+    update = _confirm_and_hint_ui(x_col, y_col, crs_text, chat_history, session_id)
+    return update[5], update[0], update[1], update[7]
+
+
+def _activate_dataset_api(dataset_id, session_id, chat_history):
+    update = _activate_dataset_from_files(dataset_id, session_id, chat_history)
+    selected_tab = _select_tab("map") if isinstance(update[1], str) else gr.skip()
+    return *update[:6], selected_tab, update[8]
 
 
 def _is_skip(value) -> bool:
     return value is None or (isinstance(value, dict) and "value" not in value)
 
 
-def _handle_chat_ui(chat_history, user_message, session_id, figure_state):
-    active_session_id = _activate_session(session_id)
-    baseline_figures = _render_figure_viewer(figure_state)
-    asked_for_data = bool(_DATA_TAB_RE.search(str(user_message or "")))
-    asked_for_plots = bool(_PLOT_TAB_RE.search(str(user_message or "")))
-    next_tab = "data" if asked_for_data else None
-    map_updated = False
-    plots_updated = False
-    for update in handle_chat(chat_history, user_message, active_session_id, figure_state):
-        if isinstance(update, (tuple, list)):
-            update = tuple(update)
-            figs = update[4] if len(update) > 4 else None
-            figs_html = figs.get("value") if isinstance(figs, dict) else figs
-            if isinstance(figs_html, str) and figs_html != baseline_figures:
-                plots_updated = True
-            if len(update) > 1 and not _is_skip(update[1]):
-                map_updated = True
-            yield (*update, active_session_id)
-        else:
-            yield update
-    if next_tab is None:
-        # Analyses land on the map by default; Plots only when nothing drew on the map or plots were asked for.
-        if plots_updated and (asked_for_plots or not map_updated):
-            next_tab = "plots"
-        elif map_updated:
-            next_tab = "map"
-    if next_tab:
-        _NEXT_TAB[active_session_id] = next_tab
+def _chat_envelope(history):
+    entries = list(history or [])
+    if entries and entries[0].get("role") == "system":
+        metadata = entries[0].get("metadata") or {}
+        match = re.fullmatch(r"movement:(\d+):([a-f0-9]{32}|none):(mobile|desktop)", metadata.get("title") or "")
+        if match:
+            return entries[1:], int(match[1]), match[2], match[3] == "mobile"
+    return entries, None, None, False
+
+
+def _clear_conversation(session_id):
+    workspace = _workspace(_activate_session(session_id))
+    with workspace.lock:
+        workspace.conversation += 1
+        workspace.next_tab = None
+    return []
+
+
+def _handle_chat_ui(chat_history, user_message, session_id, figure_state, *, include_files=False):
+    sid = _activate_session(session_id)
+    workspace = _workspace(sid)
+    history, generation, expected_dataset, mobile = _chat_envelope(chat_history)
+    with workspace.lock:
+        generation = workspace.conversation if generation is None else generation
+        activation = workspace.activation
+        submitted_dataset = workspace.active
+        actual = submitted_dataset.id if submitted_dataset else "none"
+    turn = workspace.begin_turn(generation)
+    if expected_dataset is not None and expected_dataset != actual:
+        if workspace.is_current_turn(generation, turn):
+            response = ([*history, {"role": "assistant", "content": "The active track changed. Review it and send the request again."}],
+                        gr.skip(), gr.skip(), gr.skip(), gr.skip(), gr.skip(), sid)
+            yield (*response, *(gr.skip() for _ in files_panel.outputs)) if include_files else response
+        return
+    text = str(user_message or "").strip()
+    navigation_only = _NAVIGATION_ONLY_RE.fullmatch(text)
+    asked_for_data = bool(_DATA_TAB_RE.search(text))
+    asked_for_plots = bool(_PLOT_TAB_RE.search(text))
+    for update in handle_chat(history, user_message, sid, figure_state,
+                              selection=(submitted_dataset, activation), cumulative=True):
+        chat, map_html, download, status, figs, new_figures = update
+        with workspace.lock:
+            if workspace.expired:
+                return
+            if not workspace.is_current_turn(generation, turn):
+                chat = gr.skip()
+            # The dataset may have changed between a worker yield and Gradio serialization.
+            current = workspace.active
+            if not _is_skip(map_html) and current is not None:
+                map_value, new_figures, download = _published_result(current)
+                map_html = gr.update(value=map_value)
+                figs = gr.update(value=_render_figure_viewer(new_figures, len(new_figures) - 1))
+            response = (chat, map_html, download, status, figs, new_figures, sid)
+            if include_files:
+                response += _move_files_views(sid, changed_only=True)
+        yield response
+    with workspace.lock:
+        if (workspace.activation == activation and workspace.is_current_turn(generation, turn)
+                and not (mobile and navigation_only)):
+            if asked_for_data or (navigation_only and navigation_only[1].lower() == "files"):
+                workspace.next_tab = ("files", mobile)
+            elif asked_for_plots:
+                workspace.next_tab = ("plots", mobile)
+
+
+def _handle_chat_with_files(chat_history, user_message, session_id, figure_state):
+    yield from _handle_chat_ui(chat_history, user_message, session_id, figure_state, include_files=True)
+
+
+def _chat_with_files_denied(*args):
+    return (*_chat_denied(*args), *(gr.skip() for _ in files_panel.outputs))
+
+
+def _activate_dataset_with_files(dataset_id, session_id, chat_history):
+    sid = _activate_session(session_id)
+    workspace = _workspace(sid)
+    with workspace.lock:
+        update = _activate_dataset_from_files(dataset_id, sid, chat_history)
+        return (*update, *_move_files_views(sid))
 
 
 def _chat_denied(markdown, chat_history, user_message, session_id, figure_state):
-    history = list(chat_history or []) + [
+    history, generation, _, _ = _chat_envelope(chat_history)
+    workspace = _workspace(_activate_session(session_id))
+    with workspace.lock:
+        generation = workspace.conversation if generation is None else generation
+        turn = workspace.begin_turn(generation)
+        if not workspace.is_current_turn(generation, turn):
+            return (gr.skip(),) * 6 + (session_id,)
+    history = history + [
         {"role": "user", "content": str(user_message or "")},
         {"role": "assistant", "content": markdown},
     ]
-    return history, gr.skip(), gr.skip(), _status_clear_update(), gr.skip(), figure_state, session_id
+    return history, gr.skip(), gr.skip(), _status_clear_update(), gr.skip(), gr.skip(), session_id
 
 
 def _status_message(label: str, started_at: float | None = None) -> str:
@@ -1658,7 +1596,7 @@ def _status_message(label: str, started_at: float | None = None) -> str:
         elapsed = f"<span class='spatchat-status-time'>Working for {seconds}s</span>"
     dots = "<span class='spatchat-typing-dots'><span></span><span></span><span></span></span>"
     return (
-        f"<span class='spatchat-status'>{dots}{label}</span>"
+        f"<span role='status' class='spatchat-status'>{dots}{label}</span>"
         + (f" {elapsed}" if elapsed else "")
     )
 
@@ -1672,6 +1610,7 @@ def _run_with_status(session_id: str, status_label: str, fn):
     yield gr.skip(), gr.skip(), gr.skip(), gr.update(value=_status_message(status_label, started_at)), gr.skip(), gr.skip()
 
     result_box = {}
+    context = copy_context()
 
     def _target():
         try:
@@ -1680,18 +1619,20 @@ def _run_with_status(session_id: str, status_label: str, fn):
         except Exception as exc:  # pragma: no cover
             result_box["error"] = exc
 
-    worker = threading.Thread(target=_target, daemon=True)
+    worker = threading.Thread(target=context.run, args=(_target,), daemon=True)
     worker.start()
 
     last_second = -1
-    while worker.is_alive():
-        current_second = int(time.time() - started_at)
-        if current_second != last_second:
-            yield gr.skip(), gr.skip(), gr.skip(), gr.update(value=_status_message(status_label, started_at)), gr.skip(), gr.skip()
-            last_second = current_second
-        time.sleep(0.15)
-
-    worker.join()
+    try:
+        while worker.is_alive():
+            current_second = int(time.time() - started_at)
+            if current_second != last_second:
+                yield gr.skip(), gr.skip(), gr.skip(), gr.update(value=_status_message(status_label, started_at)), gr.skip(), gr.skip()
+                last_second = current_second
+            time.sleep(0.15)
+    finally:
+        # Cancellation closes the iterator while scientific code may still own these files.
+        worker.join()
     if "error" in result_box:
         raise result_box["error"]
     return result_box.get("result")
@@ -1754,7 +1695,151 @@ def _stream_llm_reply(chat_history, prior_history, user_message, session_id, con
 # --------------------------------------------------------------------------------------
 # Analysis + chat handler
 # --------------------------------------------------------------------------------------
-def handle_chat(chat_history, user_message, session_id, figure_state):
+def _publish_cumulative(dataset, run, previous):
+    runs = sorted((*dataset.runs.values(), run), key=lambda item: item.sequence)
+    if len(runs) == 1:
+        return None
+    publication = Run(run.root.parent.parent / "publications")
+    publication.root /= publication.id
+    try:
+        science = write_cumulative_outputs(publication.root, runs, dataset)
+        publication.map_html = _dataset_map(build_results_map(
+            dataset.frame, science["mcp_results"], science["kde_results"],
+            science["repro_manifest"]["mcp"]["percents"], science["repro_manifest"]["kde"]["percents"],
+            akde_results=science["akde_results"],
+            requested_akde_percents=science["repro_manifest"]["akde"]["percents"],
+            locoh_result=science["locoh_results"], dbbmm_result=science["dbbmm_results"],
+        ), dataset)
+        discovered = _collect_figure_entries(str(publication.root), science["akde_results"])
+        publication.figures, _ = _merge_figure_history(previous, discovered)
+        export_cumulative_runtime(publication.root, dataset.frame, runs)
+        publication.archive = package_cumulative(publication.root, runs)
+    except Exception:
+        shutil.rmtree(publication.root, ignore_errors=True)
+        raise
+    return publication
+
+
+def handle_chat(chat_history, user_message, session_id, figure_state, *, selection=None, cumulative=False):
+    sid = _activate_session(session_id)
+    workspace = _workspace(sid)
+    with workspace.lock:
+        if workspace.expired:
+            return
+        workspace.running += 1
+        dataset, activation = selection if selection is not None else (workspace.active, workspace.activation)
+        run = Run(Path(SESSIONS_ROOT) / sid)
+        if dataset is not None:
+            dataset.sequence += 1
+            run.sequence = dataset.sequence
+            earlier = max((item for item in dataset.runs.values() if item.estimator),
+                          key=lambda item: item.sequence, default=None)
+            if earlier:
+                run.followup = earlier.estimator, earlier.science["repro_manifest"][earlier.estimator]
+            run.root = run.root / "datasets" / dataset.id / "runs" / run.id
+            visible_result = dataset.publication or dataset.result
+            frames = visible_result.figures if visible_result else []
+            frame = dataset.frame
+        else:
+            run.root = run.root / ".chat" / run.id
+            frames, frame = [], None
+        iterator = _handle_chat_run(chat_history, user_message, sid, frames, run=run, dataset=dataset)
+
+    try:
+        token = _ANALYSIS_CONTEXT.set((sid, run.id, run.root, workspace))
+        try:
+            _activate_session(sid)
+            if frame is not None:
+                set_cached_df(frame.copy(deep=True))
+                set_cached_headers(list(frame.columns))
+        finally:
+            _ANALYSIS_CONTEXT.reset(token)
+
+        while not workspace.expired:
+            token = _ANALYSIS_CONTEXT.set((sid, run.id, run.root, workspace))
+            try:
+                _activate_session(sid)
+                update = next(iterator)
+                candidate_frame = get_cached_df()
+                science = analysis_results()
+            except StopIteration:
+                break
+            finally:
+                _ANALYSIS_CONTEXT.reset(token)
+            chat, map_update, download, status, figures_html, figures = update
+            archive = download.get("value") if isinstance(download, dict) and download.get("visible") else None
+            corrected = False
+            with workspace.lock:
+                if workspace.expired:
+                    break
+                active = workspace.active is dataset
+                same_selection = active and workspace.activation == activation
+                publish = same_selection
+                cancelled = archive and dataset is not None and dataset.retired
+                if cancelled:
+                    chat = [*chat[:-1], {"role": "assistant", "content": "Analysis cancelled because its dataset was removed."}]
+                elif archive and dataset is not None:
+                    run.archive = archive
+                    run.map_html = _dataset_map(map_update["value"], dataset)
+                    run.figures = figures
+                    run.science = science
+                    newest = dataset.result is None or run.sequence > dataset.result.sequence
+                    combined_error = None
+                    try:
+                        publication = _publish_cumulative(dataset, run, frames)
+                    except Exception as exc:
+                        combined_error = exc
+                    dataset.runs[run.id] = run
+                    if combined_error is None:
+                        dataset.publication = publication
+                        if newest:
+                            dataset.current_run = run.id
+                    publish = active and combined_error is None and (newest or cumulative)
+                    if publish:
+                        view_map, visible_figures, download = _published_result(dataset, cumulative=cumulative)
+                        map_update = gr.update(value=view_map)
+                        if cumulative and publication:
+                            figures = visible_figures
+                            figures_html = gr.update(value=_render_figure_viewer(figures, len(figures) - 1))
+                    note = f" The combined results could not be updated: {combined_error}." if combined_error else ""
+                    chat = [*chat[:-1], dict(chat[-1], content=(
+                        f"{chat[-1]['content']} [Download results](#movement-archive-{run.id}).{note}"
+                    ))]
+                elif same_selection and dataset is not None and candidate_frame is not None:
+                    if parse_metadata_command(user_message or "") and not candidate_frame.equals(dataset.frame):
+                        version = Dataset(dataset.path, candidate_frame, build_preview_map(candidate_frame))
+                        version.preview = _dataset_map(version.preview, version)
+                        workspace.datasets[version.id] = version
+                        workspace.activate(version)
+                        map_update = gr.update(value=version.preview)
+                        download = gr.update(value=None, visible=False)
+                        figures_html, figures = gr.update(value=_render_figure_viewer([])), []
+                        corrected = True
+            if isinstance(chat, list):
+                chat = list(chat)
+            if cancelled:
+                yield chat, gr.skip(), gr.skip(), _status_clear_update(), gr.skip(), gr.skip()
+                break
+            if corrected or (publish and archive):
+                yield chat, map_update, download, status, figures_html, figures
+            else:
+                yield chat, gr.skip(), gr.skip(), status if publish else gr.skip(), gr.skip(), gr.skip()
+    finally:
+        iterator.close()
+        delete_session(run.id)
+        _PENDING_BY_SESSION.pop(run.id, None)
+        if not run.archive:
+            shutil.rmtree(run.root, ignore_errors=True)
+        with workspace.lock:
+            workspace.running -= 1
+            if workspace.expired:
+                if not workspace.running:
+                    shutil.rmtree(Path(SESSIONS_ROOT) / sid, ignore_errors=True)
+            else:
+                _activate_session(sid)
+
+
+def _handle_chat_run(chat_history, user_message, session_id, figure_state, *, run, dataset):
     session_id, initial_df = _get_ready_dataframe(session_id)
     chat_history = list(chat_history or [])
     figure_state = list(figure_state or [])
@@ -1768,7 +1853,14 @@ def handle_chat(chat_history, user_message, session_id, figure_state):
     chat_history.append({"role": "user", "content": msg})
     yield chat_history, gr.skip(), gr.skip(), _status_clear_update(), gr.update(value=_render_figure_viewer(figure_state)), figure_state
 
-    pending = _pending_questions(session_id)
+    navigation_only = _NAVIGATION_ONLY_RE.fullmatch(msg)
+    if navigation_only:
+        title = navigation_only[1].title()
+        chat_history.append({"role": "assistant", "content": f"Opened {title}."})
+        yield chat_history, gr.skip(), gr.skip(), _status_clear_update(), gr.skip(), gr.skip()
+        return
+
+    pending = _pending_questions(dataset.id if dataset else run.id)
     normalized_msg = re.sub(r"\bbbmm\b", "dbbmm", msg, flags=re.IGNORECASE)
     if re.fullmatch(r"\s*(please\s+)?(run\s+|do\s+)?analy[sz]e(\s+(the|my)\s+(data|dataset|movement(\s+data)?))?\s*[.!]*\s*", msg, flags=re.IGNORECASE):
         normalized_msg = "movement analysis"
@@ -1784,7 +1876,6 @@ def handle_chat(chat_history, user_message, session_id, figure_state):
         df2, msg = try_apply_user_mapping(df, cmd)
         df2, _ = _ensure_default_animal_id(df2)
         set_cached_df(df2)
-        _remember_dataset_session(session_id)
         _persist_session_dataframe(session_id, df2)
 
         pending["need_id"] = (ID_COL not in df2.columns)
@@ -1860,16 +1951,13 @@ def handle_chat(chat_history, user_message, session_id, figure_state):
     has_akde = re.search(r"\bakde\b", msg_lower) is not None
     has_locoh = re.search(r"\blocoh\b", msg_lower) is not None
     has_dbbmm = re.search(r"\bdbbmm\b", msg_lower) is not None
-    if _is_level_only_followup(normalized_msg):
-        followup_estimator = _followup_estimator_from_history(prior_history)
-        if followup_estimator is not None:
-            parse_msg = f"{followup_estimator} {normalized_msg}"
-            msg_lower = parse_msg.lower()
-            has_mcp = re.search(r"\bmcp\b", msg_lower) is not None
-            has_kde = re.search(r"\bkde\b", msg_lower) is not None
-            has_akde = re.search(r"\bakde\b", msg_lower) is not None
-            has_locoh = re.search(r"\blocoh\b", msg_lower) is not None
-            has_dbbmm = re.search(r"\bdbbmm\b", msg_lower) is not None
+    followup = run.followup if _is_level_only_followup(normalized_msg) else None
+    if followup:
+        method, _ = followup
+        parse_msg = msg_lower = f"{method} {normalized_msg}"
+        has_mcp, has_kde, has_akde, has_locoh, has_dbbmm = (
+            method == name for name in ("mcp", "kde", "akde", "locoh", "dbbmm")
+        )
     home_range_request_count = sum(1 for flag in (has_mcp, has_kde, has_akde, has_locoh, has_dbbmm) if flag)
     if has_mcp:
         parsed = _parse_levels_allow_100(parse_msg)
@@ -1996,8 +2084,9 @@ def handle_chat(chat_history, user_message, session_id, figure_state):
         looks_actiony = any(v in msg_lower for v in _PARAM_VERBS)
         grouped_home_range_request = home_range_request_count > 1
         if looks_like_levels or looks_like_kv or looks_actiony or grouped_home_range_request:
-            dbbmm_list = _parse_levels_allow_100(parse_msg) or [95]
             toks = parse_kv_tokens(parse_msg)
+            level_text = toks.get("isopleths") or re.sub(r"[A-Za-z_]+\s*=\s*[^\s]+", "", parse_msg)
+            dbbmm_list = _parse_levels_allow_100(level_text) or [95]
 
             def _get_float(keys, default):
                 for k in keys:
@@ -2026,6 +2115,20 @@ def handle_chat(chat_history, user_message, session_id, figure_state):
                 n_substeps=_get_int(["subs", "substeps"], 40),
                 isopleths=tuple(dbbmm_list),
             )
+
+    if followup:
+        method, settings = followup
+        params = settings.get("params", {})
+        if method == "kde":
+            kde_params = KDEParams(**params)
+        elif method == "akde":
+            akde_params = AKDEParams(**params)
+        elif method == "locoh":
+            previous = LoCoHParams(**params)
+            locoh_params = replace(previous, isopleths=tuple(sorted(set(previous.isopleths) | set(locoh_params.isopleths))))
+        elif method == "dbbmm":
+            dbbmm_list = sorted(set(dbbmm_list) | set(settings["percents"]))
+            dbbmm_params = replace(DBBMMParams(**params), isopleths=tuple(dbbmm_list))
 
     # If not an analysis request, answer naturally
     if not mcp_list and not kde_list and not akde_list and not locoh_requested and not dbbmm_list and not any(movement_requests[k] for k in ("displacement", "step_lengths", "turning_angles", "autocorrelation", "hmm")):
@@ -2076,9 +2179,7 @@ def handle_chat(chat_history, user_message, session_id, figure_state):
         return
 
     def _run_requested_analyses():
-        df_local = get_cached_df()
-        df_local, _ = _ensure_default_animal_id(df_local)
-        set_cached_df(df_local)
+        df_local = df.copy(deep=True)
         results_exist = False
         local_warned_about_kde_100 = warned_about_kde_100
 
@@ -2095,15 +2196,13 @@ def handle_chat(chat_history, user_message, session_id, figure_state):
         movement_msgs = []
 
         if mcp_list:
-            from methods.mcp import add_mcps
-
-            add_mcps(df_local, mcp_list)
+            run_home_range("mcp", df_local, mcp_list)
             requested_percents.update(mcp_list)
             _merge_repro_manifest(mcp_list, [], None, [], None, False, None, [], None, {})
             results_exist = True
 
         if local_kde_list:
-            add_kdes(df_local, local_kde_list, params=kde_params)
+            run_home_range("kde", df_local, local_kde_list, kde_params)
             requested_kde_percents.update(local_kde_list)
             _merge_repro_manifest([], local_kde_list, kde_params, [], None, False, None, [], None, {})
             results_exist = True
@@ -2112,7 +2211,7 @@ def handle_chat(chat_history, user_message, session_id, figure_state):
             try:
                 if "timestamp" not in df_local.columns:
                     raise ValueError("AKDE requires a timestamp column.")
-                add_akdes(df_local, akde_list, params=akde_params)
+                run_home_range("akde", df_local, akde_list, akde_params)
                 requested_akde_percents.update(akde_list)
                 _merge_repro_manifest([], [], None, akde_list, akde_params, False, None, [], None, {})
                 local_akde_ran = True
@@ -2122,15 +2221,7 @@ def handle_chat(chat_history, user_message, session_id, figure_state):
 
         if locoh_requested:
             try:
-                df_locoh = df_local.rename(columns={"longitude": "lon", "latitude": "lat"})
-                local_locoh_result = compute_locoh(
-                    df=df_locoh,
-                    id_col="animal_id",
-                    x_col="lon",
-                    y_col="lat",
-                    params=locoh_params or LoCoHParams(),
-                )
-                set_locoh_results(local_locoh_result)
+                local_locoh_result = run_home_range("locoh", df_local, [], locoh_params or LoCoHParams())
                 _merge_repro_manifest([], [], None, [], None, True, locoh_params or LoCoHParams(), [], None, {})
                 results_exist = True
             except Exception as exc:
@@ -2140,16 +2231,7 @@ def handle_chat(chat_history, user_message, session_id, figure_state):
             try:
                 if "timestamp" not in df_local.columns:
                     raise ValueError("dBBMM requires a timestamp column to model movement between fixes.")
-                local_dbbmm_result = compute_dbbmm(
-                    df=df_local,
-                    id_col="animal_id",
-                    x_col="longitude",
-                    y_col="latitude",
-                    ts_col="timestamp",
-                    params=dbbmm_params,
-                    outputs_dir=get_output_dir(),
-                )
-                set_dbbmm_results(local_dbbmm_result)
+                local_dbbmm_result = run_home_range("dbbmm", df_local, dbbmm_list, dbbmm_params)
                 requested_dbbmm_percents.update(dbbmm_list)
                 _merge_repro_manifest([], [], None, [], None, False, None, dbbmm_list, dbbmm_params, {})
                 results_exist = True
@@ -2159,7 +2241,7 @@ def handle_chat(chat_history, user_message, session_id, figure_state):
         if any(movement_requests[k] for k in ("displacement", "step_lengths", "turning_angles", "autocorrelation", "hmm")):
             try:
                 _analysis_started = time.perf_counter()
-                movement_msgs.extend(_run_movement_analyses(df_local, movement_requests, get_output_dir()))
+                movement_msgs.extend(run_movement_analyses(df_local, movement_requests, get_output_dir()))
                 print(
                     f"[move analysis] {', '.join(k for k, v in movement_requests.items() if v)} on {len(df_local):,} fixes "
                     f"took {time.perf_counter() - _analysis_started:.1f}s",
@@ -2207,12 +2289,17 @@ def handle_chat(chat_history, user_message, session_id, figure_state):
             default_note = " using default settings" if used_defaults else ""
             msgs.append(f"dBBMM UDs computed ({', '.join(str(p) for p in sorted(set(dbbmm_list)))}% isopleths){default_note}. Raster and contours added.")
         msgs.extend(movement_msgs)
-        if results_exist:
-            msgs.append("_The download button is below the chat controls in the left column._")
-
-        _write_repro_scripts(get_output_dir())
-        archive_path = save_all_mcps_zip()
+        manifest = get_repro_manifest()
+        named_estimators = re.findall(r"\b(mcp|kde|akde|locoh|dbbmm)\b", msg_lower)
+        run.estimator = next((method for method in reversed(named_estimators)
+                              if manifest[method].get("percents") or manifest[method].get("requested")), None)
+        export_reproduction(get_output_dir(), df_local, manifest)
+        lineage = {"dataset_id": dataset.id, "analysis_run_id": run.id, "dataset_filename": dataset.path.name,
+                   "input": "reproducible_scripts/input_data.csv", "parameters": "reproducible_scripts/repro_config.json"}
+        (run.root / "analysis.json").write_text(json.dumps(lineage, indent=2) + "\n", encoding="utf-8")
+        write_analysis_assets()
         discovered_figures = _collect_figure_entries(get_output_dir(), akde_data=effective_akde)
+        archive_path = save_all_mcps_zip(write_assets=False)
         next_figures, active_index = _merge_figure_history(figure_state, discovered_figures)
         assistant_text = " ".join(msgs) if msgs else "Done."
         return map_html, archive_path, results_exist, assistant_text, next_figures, active_index
@@ -2317,7 +2404,10 @@ window.spatchatWatchChatScroll = () => {
   const root = document.getElementById("spatchat-chatbot");
   if (!root || root.__spatchatScrollInit) return;
   root.__spatchatScrollInit = true;
-  const scrollNow = () => requestAnimationFrame(() => window.spatchatScrollChatToBottom && window.spatchatScrollChatToBottom());
+  const scrollNow = () => {
+    if (matchMedia("(max-width: 1024px)").matches) return;
+    requestAnimationFrame(() => window.spatchatScrollChatToBottom && window.spatchatScrollChatToBottom());
+  };
   const observer = new MutationObserver(scrollNow);
   observer.observe(root, { childList: true, subtree: true, characterData: true });
   scrollNow();
@@ -2326,6 +2416,7 @@ window.spatchatWatchChatScroll = () => {
 window.spatchatFitViewport = function() {
   const workarea = document.getElementById("spatchat-workarea");
   if (!workarea) return false;
+  if (matchMedia("(max-width: 1024px)").matches) return true;
   const top = workarea.getBoundingClientRect().top;
   const available = Math.max(360, Math.round(window.innerHeight - top - 12));
   workarea.style.height = available + "px";
@@ -2375,32 +2466,101 @@ window.spatchatGallery = (() => {
   let items = [];
   let idx = 0;
   let box = null;
+  let trigger = null;
+  let floating = false;
 
   function ensure() {
     if (box) return box;
-    box = document.createElement("div");
+    box = document.createElement("dialog");
     box.id = "spatchat-lightbox";
+    box.setAttribute("aria-label", "Enlarged figure");
     box.innerHTML =
       '<div class="sl-backdrop" data-sl="close"></div>' +
-      '<section class="sl-panel" role="dialog" aria-modal="true" aria-label="Enlarged figure">' +
+      '<section class="sl-panel">' +
       '<header class="sl-head"><div class="sl-copy"><div class="sl-title"></div><div class="sl-sub"></div></div>' +
       '<div class="sl-nav"><span class="sl-count"></span>' +
       '<button type="button" data-sl="prev" aria-label="Previous">&larr;</button>' +
       '<button type="button" data-sl="next" aria-label="Next">&rarr;</button>' +
-      '<button type="button" data-sl="close" class="sl-close" aria-label="Close">&times;</button></div></header>' +
-      '<div class="sl-body"></div></section>';
+      '<button type="button" data-sl="zoom" class="movement-mobile" aria-pressed="false" aria-label="Zoom figure">+</button>' +
+      '<button type="button" data-sl="beside" class="movement-desktop-only">Beside map</button>' +
+      '<button type="button" data-sl="close" class="sl-close" autofocus aria-label="Close">&times;</button></div></header>' +
+      '<div class="sl-body"></div></section>' +
+      '<button type="button" class="sl-resize" aria-label="Resize figure" title="Resize figure (arrow keys)"></button>';
     box.addEventListener("click", (event) => {
       const target = event.target.closest("[data-sl]");
       if (!target) return;
       const action = target.dataset.sl;
       if (action === "close") close();
+      if (action === "beside" && !floating) {
+        floating = true;
+        box.close();
+        box.classList.add("sl-floating");
+        box.show();
+        document.querySelector('#spatchat-tabs [role="tab"][aria-controls="spatchat-map-pane"]')?.click();
+        box.querySelector(".sl-close").focus();
+      }
       if (action === "prev") show(idx - 1);
       if (action === "next") show(idx + 1);
+      if (action === "zoom") {
+        const zoomed = box.querySelector(".sl-body").classList.toggle("movement-zoomed");
+        target.setAttribute("aria-pressed", String(zoomed));
+        target.textContent = zoomed ? "−" : "+";
+      }
+    });
+    const head = box.querySelector(".sl-head");
+    let drag;
+    head.addEventListener("pointerdown", event => {
+      if (!floating || event.button !== 0 || event.target.closest("button")) return;
+      const rect = box.getBoundingClientRect();
+      drag = { x: event.clientX - rect.left, y: event.clientY - rect.top };
+      head.setPointerCapture(event.pointerId);
+    });
+    head.addEventListener("pointermove", event => {
+      if (!drag) return;
+      box.style.left = Math.max(0, Math.min(innerWidth - 100, event.clientX - drag.x)) + "px";
+      box.style.top = Math.max(0, Math.min(innerHeight - 64, event.clientY - drag.y)) + "px";
+    });
+    head.addEventListener("lostpointercapture", () => { drag = null; });
+    const resize = box.querySelector(".sl-resize");
+    let resizing;
+    function resizeTo(width, height) {
+      const rect = box.getBoundingClientRect();
+      const maxWidth = Math.min(innerWidth * .9, innerWidth - rect.left);
+      const maxHeight = Math.min(innerHeight * .9, innerHeight - rect.top);
+      box.style.width = Math.max(290, Math.min(maxWidth, width)) + "px";
+      box.style.height = Math.max(220, Math.min(maxHeight, height)) + "px";
+    }
+    resize.addEventListener("pointerdown", event => {
+      if (!floating || event.button !== 0) return;
+      const rect = box.getBoundingClientRect();
+      resizing = { x: event.clientX, y: event.clientY, w: rect.width, h: rect.height };
+      resize.setPointerCapture(event.pointerId);
+    });
+    resize.addEventListener("pointermove", event => {
+      if (resizing) resizeTo(resizing.w + event.clientX - resizing.x, resizing.h + event.clientY - resizing.y);
+    });
+    resize.addEventListener("lostpointercapture", () => { resizing = null; });
+    resize.addEventListener("keydown", event => {
+      const delta = { ArrowLeft: [-24, 0], ArrowRight: [24, 0], ArrowUp: [0, -24], ArrowDown: [0, 24] }[event.key];
+      if (!delta) return;
+      event.preventDefault();
+      event.stopPropagation();
+      const rect = box.getBoundingClientRect();
+      resizeTo(rect.width + delta[0], rect.height + delta[1]);
+    });
+    box.addEventListener("close", () => {
+      document.body.classList.remove("spatchat-lightbox-open");
+      if (box.open) return;
+      floating = false;
+      box.classList.remove("sl-floating");
+      box.style.cssText = "";
+      if (trigger?.isConnected) trigger.focus({ preventScroll: true });
+      trigger = null;
     });
     document.body.appendChild(box);
     document.addEventListener("keydown", (event) => {
-      if (!box.classList.contains("open")) return;
-      if (event.key === "Escape") close();
+      if (!box.open || (floating && !box.contains(document.activeElement))) return;
+      if (floating && event.key === "Escape") close();
       if (event.key === "ArrowLeft") show(idx - 1);
       if (event.key === "ArrowRight") show(idx + 1);
     });
@@ -2418,6 +2578,11 @@ window.spatchatGallery = (() => {
     b.querySelector('[data-sl="prev"]').disabled = idx <= 0;
     b.querySelector('[data-sl="next"]').disabled = idx >= items.length - 1;
     const body = b.querySelector(".sl-body");
+    body.classList.remove("movement-zoomed");
+    const zoom = b.querySelector('[data-sl="zoom"]');
+    zoom.disabled = !item.src;
+    zoom.setAttribute("aria-pressed", "false");
+    zoom.textContent = "+";
     body.innerHTML = "";
     if (item.src) {
       const img = document.createElement("img");
@@ -2430,7 +2595,7 @@ window.spatchatGallery = (() => {
       table.innerHTML = item.table;
       body.appendChild(table);
     }
-    body.scrollTop = 0;
+    body.scrollTo(0, 0);
   }
 
   function open(el) {
@@ -2443,15 +2608,19 @@ window.spatchatGallery = (() => {
       src: (t.querySelector("img") || {}).src || "",
       table: (t.querySelector(".spatchat-thumb-table") || {}).innerHTML || "",
     }));
-    ensure().classList.add("open");
-    document.body.classList.add("spatchat-lightbox-open");
+    trigger = el;
+    const dialog = ensure();
+    if (!dialog.open) {
+      floating = false;
+      dialog.showModal();
+      document.body.classList.add("spatchat-lightbox-open");
+    }
     show(thumbs.indexOf(el));
     return false;
   }
 
   function close() {
-    if (box) box.classList.remove("open");
-    document.body.classList.remove("spatchat-lightbox-open");
+    if (box) box.close();
   }
 
   return { open, close };
@@ -2860,6 +3029,7 @@ window.spatchatInitMapDropzone = function() {
   // its contentDocument is replaced on every reload, so re-wire on "load".
   function wireIframeDoc(iframe) {
     if (!iframe) return;
+    iframe.title = "Movement map";
     const wire = () => {
       let doc;
       try {
@@ -2888,12 +3058,15 @@ window.spatchatInitMapDropzone = function() {
 };
 
 (function initMapDropzoneWithRetry() {
-  function setUploadTooltip() {
+  function labelControls() {
     const btn = document.getElementById("spatchat-file-input");
-    if (btn && !btn.title) {
+    const send = document.getElementById("spatchat-send-btn");
+    if (send) send.setAttribute("aria-label", "Send message");
+    if (btn) {
+      btn.setAttribute("aria-label", "Upload movement CSV or text file");
       btn.title = "Upload movement CSV (.csv or .txt) — or drag a file onto the map";
     }
-    return !!btn;
+    return !!btn && !!send;
   }
 
   function tryInit() {
@@ -2908,13 +3081,13 @@ window.spatchatInitMapDropzone = function() {
       }
     });
     const dropzoneReady = window.spatchatInitMapDropzone();
-    const tooltipReady = setUploadTooltip();
-    if (dropzoneReady && tooltipReady) return;
+    const controlsReady = labelControls();
+    if (dropzoneReady && controlsReady) return;
     let attempts = 0;
     const timer = setInterval(() => {
       attempts += 1;
       const dzOk = window.spatchatInitMapDropzone();
-      const ttOk = setUploadTooltip();
+      const ttOk = labelControls();
       if ((dzOk && ttOk) || attempts > 40) {
         clearInterval(timer);
       }
@@ -2940,11 +3113,23 @@ def _logo_html() -> str:
     return f'<img src="{src}" alt="Spatchat" draggable="false">'
 
 
+_MOBILE = Path(__file__).with_name("mobile")
+_SPLITTER_HEAD += "<script>" + (_MOBILE / "mobile.js").read_text() + "</script>"
+_SPLITTER_HEAD += """<style>
+body:not([data-movement-view]) :is(#movement-shell,#movement-intro,#movement-sheet,#movement-resize,#movement-files-heading,.movement-mobile) {
+    display: none;
+}
+</style>"""
+_MOBILE_STYLE = "<style>" + (_MOBILE / "mobile.css").read_text() + "</style>"
 _LOGO_HTML = _logo_html()
+_ROOM_CITATION = (
+    "© 2025 Ho Yi Wan, Logan Hysen &amp; Lokesh Lokesh &middot; Cite: Wan, H.Y. &amp; Hysen, L. (2025). "
+    "<i>Spatchat: Animal Movement and Home Range Analysis.</i>"
+)
 
 with gr.Blocks(title="SpatChat: Home Range Analysis") as demo:
     session_state = gr.State(None)
-    library_state = gr.State(_new_library())
+    selected_dataset = gr.State(None)
     figure_state = gr.State([])
     gr.HTML("""
     <style>
@@ -3868,6 +4053,9 @@ with gr.Blocks(title="SpatChat: Home Range Analysis") as demo:
         margin-top: 8px !important;
         box-shadow: var(--spatchat-shadow);
     }
+    #spatchat-coordinates:not(:has(.coordinate-heading)) { display: none; }
+    #spatchat-coordinates { gap: 8px; }
+    #spatchat-coordinates .coordinate-heading { font-size: 16px; color: var(--spatchat-text); margin: 0; }
     #spatchat-confirm {
         margin-top: 8px !important;
         background: var(--spatchat-surface) !important;
@@ -4223,7 +4411,11 @@ with gr.Blocks(title="SpatChat: Home Range Analysis") as demo:
     .spatchat-thumb-zoom { position: absolute; top: 8px; right: 8px; background: rgba(16, 23, 36,.78); color: #fff; font-size: 11px; font-weight: 600; padding: 3px 9px; border-radius: 999px; opacity: 0; transition: opacity .12s; }
     .spatchat-thumb:hover .spatchat-thumb-zoom, .spatchat-thumb:focus-visible .spatchat-thumb-zoom { opacity: 1; }
     #spatchat-lightbox { position: fixed; inset: 0; z-index: 100000; display: none; align-items: center; justify-content: center; }
-    #spatchat-lightbox.open { display: flex; }
+    #spatchat-lightbox[open] {
+        display: flex; width: 100%; height: 100%; max-width: none; max-height: none;
+        padding: 0; border: 0; background: transparent; color: var(--spatchat-text);
+    }
+    #spatchat-lightbox::backdrop { background: transparent; }
     #spatchat-lightbox .sl-backdrop { position: absolute; inset: 0; background: rgba(8, 10, 14,.62); backdrop-filter: blur(2px); }
     #spatchat-lightbox .sl-panel { position: relative; display: flex; flex-direction: column; width: min(1100px, 92vw); height: min(86vh, 900px);
         background: var(--spatchat-surface, #fff); color: var(--spatchat-text, #101724); border-radius: 16px; overflow: hidden;
@@ -4360,8 +4552,112 @@ with gr.Blocks(title="SpatChat: Home Range Analysis") as demo:
     body.spatchat-embedded:not(.spatchat-dark) .gradio-container .main,
     body.spatchat-embedded:not(.spatchat-dark) #spatchat-workarea, body.spatchat-embedded:not(.spatchat-dark) #spatchat-splitter { background: transparent !important; }
     body.spatchat-dark #spatchat-sidebar, body.spatchat-dark #spatchat-mapcol, body.spatchat-dark #spatchat-workarea, body.spatchat-dark #spatchat-splitter { background: var(--spatchat-connect-bg) !important; }
+
+    /* Compact layout. Let the page scroll between chat and results. */
+    @media (max-width: 1024px) {
+        .gradio-container .main {
+            max-width: 100% !important;
+            padding: env(safe-area-inset-top) max(8px, env(safe-area-inset-right))
+                max(12px, env(safe-area-inset-bottom)) max(8px, env(safe-area-inset-left));
+        }
+        .html-container:has(#spatchat-topbar) { padding: 0; }
+        #spatchat-topbar { flex-wrap: wrap; gap: 6px; margin: 0; padding: 10px; }
+        #spatchat-topbar .sp-brand { flex: 0 0 84px; min-height: 44px; }
+        #spatchat-topbar .sp-brand img { width: 100%; height: auto; }
+        #spatchat-topbar .sp-room { flex: 1 1 calc(100% - 90px); text-wrap: balance; }
+        #spatchat-topbar .sp-spacer { display: none; }
+        #spatchat-topbar .sp-link { padding: 0 2px; line-height: 44px; }
+        #spatchat-topbar .sp-link, #spatchat-topbar button { white-space: nowrap; }
+        #spatchat-topbar .spatchat-title-actions button { margin: 0; }
+        #spatchat-topbar .spatchat-title-actions { margin-left: auto; gap: 6px; }
+        #spatchat-theme-btn, #spatchat-share-btn { height: 44px; padding-inline: 6px !important; }
+        #spatchat-share-btn, #spatchat-send-btn { color: #24111b !important; }
+        #spatchat-topbar :focus-visible, #spatchat-workarea button:focus-visible {
+            outline: 2px solid var(--spatchat-text); outline-offset: -3px;
+        }
+
+        body #spatchat-workarea, body.spatchat-embedded #spatchat-workarea {
+            height: auto !important;
+            min-height: 0;
+            flex-flow: column nowrap;
+            overflow: visible;
+        }
+        #spatchat-splitter { display: none !important; }
+        #spatchat-sidebar, #spatchat-mapcol {
+            width: 100% !important;
+            max-width: 100% !important;
+            flex: none !important;
+            padding: 12px !important;
+            overflow: visible !important;
+        }
+        #spatchat-sidebar { height: auto; }
+        #spatchat-chatbot .bubble-wrap { padding-block: 0; max-height: clamp(21rem, 55dvh, 38rem); }
+        #spatchat-chatbot .message-wrap { padding-bottom: 0 !important; }
+        #spatchat-chatbot .message, #spatchat-chatbot .message * {
+            font-size: 16px; line-height: 1.5; overflow-wrap: anywhere;
+        }
+        #spatchat-chatbot .message :is(table, pre) { display: block; max-width: 100%; overflow: auto; }
+        #spatchat-status:has(.prose:empty) { display: none; }
+        #spatchat-status .html-container { padding: 0; }
+        #spatchat-chips { display: grid !important; grid-template-columns: repeat(2, minmax(0, 1fr)); }
+        #spatchat-chips .spatchat-chip {
+            align-self: stretch !important; padding: 6px !important;
+            min-height: 44px; font-size: 14px !important; white-space: normal;
+        }
+        #spatchat-chips #spatchat-sample-btn { background: var(--spatchat-accent-soft) !important; color: var(--spatchat-text) !important; }
+        #spatchat-input-row { margin-bottom: 0 !important; gap: 4px !important; padding: 5px !important; }
+        #spatchat-user-input { min-width: 0 !important; }
+        #spatchat-user-input textarea, #spatchat-dataset-select input, #spatchat-sidebar input {
+            font-size: 16px !important; scroll-margin-block: 4rem;
+        }
+        #spatchat-user-input textarea { max-height: min(10rem, 35dvh) !important; resize: none !important; }
+        #spatchat-file-input, #spatchat-send-btn {
+            flex-basis: 44px !important; width: 44px !important; height: 44px !important;
+        }
+        #spatchat-confirm, #spatchat-download, #spatchat-files-actions button { min-height: 44px; }
+
+        #spatchat-mapcol { height: clamp(28rem, 78dvh, 48rem); }
+        #spatchat-confirm, #spatchat-download { color: var(--spatchat-text) !important; }
+        #spatchat-map .spatchat-map-empty-hint { padding: 0 8px 50px !important; }
+        #spatchat-tabs #spatchat-map .spatchat-map-empty-hint > .spatchat-map-empty-hint-card { padding: 12px 18px !important; }
+        #spatchat-map .spatchat-map-empty-hint-sub { font-size: 12px !important; color: var(--spatchat-text-secondary) !important; }
+        /* Gradio measures these duplicate tabs to populate its overflow menu. */
+        #spatchat-tabs .tab-container[aria-hidden="true"] { visibility: hidden; }
+        /* Embedded hosts resize to content. Keep panel sizing independent of iframe height. */
+        body.spatchat-embedded #spatchat-chatbot .bubble-wrap { max-height: 32rem; }
+        body.spatchat-embedded #spatchat-mapcol { height: 36rem; }
+        #spatchat-tabs .tab-container button { min-height: 44px; padding-inline: 12px !important; }
+        #spatchat-tabs button[role="tab"].selected { color: var(--spatchat-text) !important; }
+        #spatchat-tabs .tabitem:has(.spatchat-empty-state) .spatchat-figure-root:empty { display: none; }
+        #spatchat-files-pane { overflow-wrap: anywhere; }
+        #spatchat-files-actions { justify-content: center; }
+        body.spatchat-dark #spatchat-files-remove, body.spatchat-dark .spatchat-files-problem {
+            color: #ffa6a1 !important;
+            border-color: currentColor !important;
+        }
+        .spatchat-gallery-bar { flex-wrap: wrap; }
+        .spatchat-thumb-title { font-size: 14px; overflow-wrap: anywhere; }
+        .spatchat-thumb-sub { font-size: 12px; }
+        #spatchat-lightbox .sl-panel { height: auto; max-height: 90dvh; }
+        #spatchat-lightbox .sl-body img { max-height: 60dvh; }
+        #spatchat-lightbox .sl-head { flex-wrap: wrap; padding: 10px; max-height: 42dvh; overflow: auto; }
+        #spatchat-lightbox .sl-copy { overflow-wrap: anywhere; }
+        #spatchat-lightbox .sl-nav { margin-left: auto; }
+        #spatchat-lightbox .sl-nav button { width: 44px; height: 44px; }
+        #spatchat-lightbox .sl-body { padding: 8px; justify-content: start; }
+        #spatchat-lightbox .sl-table { min-width: 0; font-size: 14px; }
+    }
+    @media (max-width: 359px) {
+        #spatchat-chatbot .bubble-wrap { max-height: 28rem; }
+        #spatchat-topbar { gap: 4px; padding: 8px; }
+        #spatchat-topbar .sp-link, #spatchat-topbar button { font-size: 12px !important; }
+    }
+    @media (min-width: 680px) and (max-width: 1024px) {
+        #spatchat-topbar .sp-room { flex-basis: 220px; }
+        #spatchat-chips { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+    }
     </style>
-    """)
+    """ + _MOBILE_STYLE)
     gr.HTML(f"""
     <div id="spatchat-topbar">
       <a class="sp-brand" href="https://spatchat.org/browse" target="_top" rel="noopener" title="SpatChat rooms">{_LOGO_HTML}</a>
@@ -4373,145 +4669,204 @@ with gr.Blocks(title="SpatChat: Home Range Analysis") as demo:
         <button id="spatchat-theme-btn" type="button" onclick="window.spatchatToggleTheme && window.spatchatToggleTheme()">
           <span class="spatchat-theme-light">Dark mode</span><span class="spatchat-theme-dark">Light mode</span>
         </button>
-        <button id="spatchat-share-btn" type="button" onclick="
-          navigator.clipboard.writeText('https://spatchat.org/browse/?room=move');
-          this.textContent = 'Link copied';
-          setTimeout(() => {{ this.textContent = 'Share'; }}, 1500);
-        ">Share</button>
+        <button type="button" data-action="methods">All methods and parameters</button>
+        {SHARE_LINKS.replace('<summary>Share room</summary>', '<summary id="spatchat-share-btn" role="button">Share</summary>')}
       </div>
     </div>
-    """)
+    """, elem_id="spatchat-topbar-block")
 
-    with gr.Row(elem_id="spatchat-workarea"):
-        with gr.Column(scale=3, min_width=0, elem_id="spatchat-sidebar"):
-            chatbot_kwargs = {
-                "label": "Spatchat",
-                "show_label": False,
-                "layout": "bubble",
-                "value": [{"role": "assistant", "content": "Hi, I'm Spatchat! This room helps you analyze home ranges and movement behavior from movement data.\n\nUpload a movement CSV to begin: it should include coordinates, and can also include timestamps and animal IDs for track-aware analyses.\nThis room can:\n- estimate home ranges with MCP, KDE, AKDE, LoCoH, and dBBMM\n- analyze movement patterns using displacement, step lengths, turning angles, and autocorrelation diagnostics\n- identify behavioral states with a hidden Markov model"}],
-                "elem_id": "spatchat-chatbot",
-            }
-            if _component_accepts_kw(gr.Chatbot, "type"):
-                chatbot_kwargs["type"] = "messages"
-            if _component_accepts_kw(gr.Chatbot, "buttons"):
-                chatbot_kwargs["buttons"] = []
-            if _component_accepts_kw(gr.Chatbot, "feedback_options"):
-                chatbot_kwargs["feedback_options"] = None
-            chatbot = gr.Chatbot(**chatbot_kwargs)
-            status_output = gr.HTML(value="", visible=True, elem_id="spatchat-status")
-            with gr.Row(elem_id="spatchat-chips"):
-                sample_btn = gr.Button("Try sample data", elem_id="spatchat-sample-btn", size="sm", elem_classes=["spatchat-chip"], scale=0, min_width=0)
-                chip_buttons = [
-                    gr.Button(label, size="sm", elem_classes=["spatchat-chip"], scale=0, min_width=0)
-                    for label in _SUGGESTION_CHIPS
-                ]
-            with gr.Row(elem_id="spatchat-input-row"):
-                file_input = gr.UploadButton(
-                    "+",
-                    file_types=[".csv", ".txt"],
-                    elem_id="spatchat-file-input",
-                    scale=0,
-                    min_width=44,
-                )
-                user_input = gr.Textbox(label="", show_label=False, placeholder="Message Spatchat...", lines=1, elem_id="spatchat-user-input", scale=1)
-                send_btn = gr.Button("\u2191", elem_id="spatchat-send-btn", scale=0, min_width=40)
-            x_col = gr.Dropdown(label="X column", choices=[], visible=False, elem_id="spatchat-x-col")
-            y_col = gr.Dropdown(label="Y column", choices=[], visible=False, elem_id="spatchat-y-col")
-            crs_text = gr.Text(label="CRS (e.g. '32633', '33N', or 'EPSG:32633')", visible=False, elem_id="spatchat-crs")
-            confirm_btn = gr.Button("Confirm Coordinate Settings", visible=False, elem_id="spatchat-confirm")
-            download_btn = gr.DownloadButton("Download results", value=None, visible=False, elem_id="spatchat-download")
-        with gr.Column(scale=0, min_width=14, elem_id="spatchat-splitter"):
-            gr.HTML("<div class='spatchat-splitter-handle' onmousedown='return window.spatchatBeginResize ? window.spatchatBeginResize(event) : false;' title='Drag to resize panels'></div>")
-        with gr.Column(scale=5, min_width=0, elem_id="spatchat-mapcol"):
-            dataset_selector = gr.Dropdown(label="Dataset", show_label=False, container=False, choices=[], value=None, visible=False, interactive=True, elem_id="spatchat-dataset-select", scale=0)
-            with gr.Tabs(elem_id="spatchat-tabs") as main_tabs:
-                with gr.Tab("Map", id="map"):
-                    map_output = gr.HTML(label="Map Preview", value=render_empty_map(), show_label=False, elem_id="spatchat-map")
-                with gr.Tab("Plots", id="plots", elem_id="spatchat-plots-pane"):
-                    figure_output = gr.HTML(value=_render_figure_viewer([]), elem_id="spatchat-figure-layer")
-                files_panel = sfiles.build(gr)
-            with gr.Column(visible=False):  # superseded by the Files tab (a CSV opens there as a datasheet)
-                datasheet_empty = gr.HTML(value=_EMPTY_DATA_HTML, visible=True)
-                datasheet = gr.Dataframe(label=f"Data (first {_DATASHEET_MAX_ROWS} rows)", interactive=False, wrap=False, elem_id="spatchat-datasheet")
-    gr.HTML("""
+    with gr.Column(elem_id="movement-workspace"):
+        gr.HTML((_MOBILE / "shell.html").read_text().replace("{{citation}}", _ROOM_CITATION).replace("{{share}}", SHARE_LINKS), elem_id="movement-shell")
+        navigation_signal = gr.HTML(elem_id="movement-navigation")
+        gr.HTML(METHOD_HELP, elem_id="movement-method-dialog")
+        with gr.Row(elem_id="spatchat-workarea"):
+            with gr.Column(scale=5, min_width=0, elem_id="spatchat-mapcol"):
+                gr.HTML("""
+                    <section class="movement-onboarding" aria-label="Load movement data">
+                      <h2>Start with a track</h2>
+                      <p>Upload a CSV with coordinates, or explore the sample track.</p>
+                      """ + UPLOAD_ACTIONS + """
+                    </section>""", elem_id="movement-intro")
+                with gr.Tabs(elem_id="spatchat-tabs") as main_tabs:
+                    with gr.Tab("Map", id="map", elem_id="spatchat-map-pane", render_children=True):
+                        map_output = gr.HTML(label="Map Preview", value=render_empty_map(), show_label=False, elem_id="spatchat-map")
+                    with gr.Tab("Plots", id="plots", elem_id="spatchat-plots-pane", render_children=True):
+                        figure_output = gr.HTML(value=_render_figure_viewer([]), elem_id="spatchat-figure-layer")
+                    files_panel = sfiles.build(gr, wire_preview=False)
+                archive_request = gr.Textbox(elem_id="movement-archive-request", show_label=False)
+                archive_resolve = gr.Button("Resolve saved result", elem_id="movement-archive-resolve")
+
+                gr.HTML("""
+                    <section class="movement-track movement-with-track" data-movement-controls aria-label="Track summary">
+                      <details><summary><span class="track-summary" data-track-detail></span></summary>
+                        <div class="movement-track-information" role="region" aria-label="Track details" tabindex="0">
+                          <p data-track-period></p>
+                          <p data-track-animals></p>
+                        </div>
+                      </details>
+                    </section>""", elem_id="movement-sheet")
+                with gr.Column(visible=False):  # superseded by the Files tab (a CSV opens there as a datasheet)
+                    datasheet_empty = gr.HTML(value=_EMPTY_DATA_HTML, visible=True)
+                    datasheet = gr.Dataframe(label=f"Data (first {_DATASHEET_MAX_ROWS} rows)", interactive=False, wrap=False, elem_id="spatchat-datasheet")
+            gr.HTML("""
+                <div role="separator" tabindex="0" aria-label="Resize results and chat"
+                     aria-orientation="horizontal" aria-controls="spatchat-mapcol spatchat-sidebar"
+                 aria-valuemin="0" aria-valuemax="100" aria-valuenow="100"
+                 aria-description="Use arrow keys to resize, Enter for a split view, Home to expand Chat, and End to collapse Chat."
+                     id="movement-resize-handle"><span aria-hidden="true"></span><span class="movement-chat-signal" role="status"></span></div>
+                """, elem_id="movement-resize")
+            with gr.Column(scale=3, min_width=0, elem_id="spatchat-sidebar"):
+                gr.HTML('<button type="button" data-action="sheet" data-movement-controls aria-label="Expand chat"><span aria-hidden="true">⌃</span></button>', elem_id="movement-sheet-action")
+                with gr.Column(min_width=0, elem_id="movement-chat-content"):
+                    chatbot_kwargs = {
+                        "label": "Spatchat",
+                        "show_label": False,
+                        "layout": "bubble",
+                        "value": [{"role": "assistant", "content": (
+                            "Upload a CSV with coordinates or try the sample data."
+                        )}],
+                        "elem_id": "spatchat-chatbot",
+                    }
+                    if _component_accepts_kw(gr.Chatbot, "type"):
+                        chatbot_kwargs["type"] = "messages"
+                    if _component_accepts_kw(gr.Chatbot, "autoscroll"):
+                        # The room already owns scrolling, including when a reader is away from the latest reply.
+                        chatbot_kwargs["autoscroll"] = False
+                    if _component_accepts_kw(gr.Chatbot, "buttons"):
+                        chatbot_kwargs["buttons"] = []
+                    if _component_accepts_kw(gr.Chatbot, "feedback_options"):
+                        chatbot_kwargs["feedback_options"] = None
+                    chatbot = gr.Chatbot(**chatbot_kwargs)
+                    chatbot.clear(fn=_clear_conversation, inputs=[session_state], outputs=[chatbot], queue=False, js="(...args) => { window.spatchatMovement?.clearChat(); return args; }")
+                    chatbot.change(fn=None, inputs=chatbot, js="(messages) => window.spatchatMovement?.conversationChanged(messages)", queue=False)
+                    status_output = gr.HTML(value="", visible=True, elem_id="spatchat-status")
+                    with gr.Row(elem_id="movement-desktop-results"):
+                        download_btn = gr.DownloadButton("Download results", value=None, visible=False, elem_id="spatchat-download")
+                    with gr.Column(elem_id="spatchat-coordinates", min_width=0):
+                        coordinate_heading = gr.HTML()
+                        x_col = gr.Dropdown(label="X column", choices=[], elem_id="spatchat-x-col")
+                        y_col = gr.Dropdown(label="Y column", choices=[], elem_id="spatchat-y-col")
+                        crs_text = gr.Text(label="CRS (e.g. '32633', '33N', or 'EPSG:32633')", elem_id="spatchat-crs")
+                        confirm_btn = gr.Button("Confirm Coordinate Settings", elem_id="spatchat-confirm")
+                with gr.Column(elem_id="movement-composer"):
+                    with gr.Row(elem_id="spatchat-chips"):
+                        gr.HTML('<button type="button" data-action="methods">All methods and parameters</button>',
+                                elem_id="movement-method-menu")
+                        sample_btn = gr.Button("Try sample data", elem_id="spatchat-sample-btn", size="sm", elem_classes=["spatchat-chip"], scale=0, min_width=0)
+                        chip_buttons = [
+                            gr.Button(label, size="sm", elem_classes=["spatchat-chip"], scale=0, min_width=0)
+                            for label in _SUGGESTION_CHIPS
+                        ]
+                    with gr.Row(elem_id="spatchat-input-row"):
+                        file_input = gr.UploadButton(
+                            "+",
+                            file_types=[".csv", ".txt"],
+                            elem_id="spatchat-file-input",
+                            scale=0,
+                            min_width=44,
+                        )
+                        user_input = gr.Textbox(label="Message SpatChat", show_label=False, placeholder="Message Spatchat...", lines=1, elem_id="spatchat-user-input", scale=1)
+                        gr.HTML('<button type="button" data-movement-controls data-action="analyze" aria-expanded="false" aria-controls="spatchat-chips">Analyze <span aria-hidden="true">⌃</span></button>', elem_id="movement-analyze")
+                        send_btn = gr.Button("\u2191", elem_id="spatchat-send-btn", scale=0, min_width=40)
+            with gr.Column(scale=0, min_width=14, elem_id="spatchat-splitter"):
+                gr.HTML("<div class='spatchat-splitter-handle' onmousedown='return window.spatchatBeginResize ? window.spatchatBeginResize(event) : false;' title='Drag to resize panels'></div>")
+    gr.HTML(f"""
     <div style="margin-top: 14px; padding-top: 10px; border-top: 1px solid rgba(16, 23, 36,0.1); font-size: 11px; color: #5c626b; text-align: center;">
-      © 2025 Ho Yi Wan, Logan Hysen &amp; Lokesh Lokesh &middot; Cite: Wan, H.Y. &amp; Hysen, L. (2025). <i>Spatchat: Animal Movement and Home Range Analysis.</i>
+      {_ROOM_CITATION}
     </div>
-    """)
+    """, elem_id="movement-footer")
 
     demo.queue(max_size=16)
 
+    upload_outputs = [
+        chatbot, status_output, coordinate_heading, x_col, y_col, map_output,
+        download_btn, session_state, figure_output, figure_state,
+    ]
     file_input.upload(
-        fn=_handle_upload_initial_ui,
-        inputs=[file_input, chatbot, session_state, figure_state],
-        outputs=[chatbot, status_output, x_col, y_col, crs_text, map_output, x_col, y_col, crs_text, confirm_btn, download_btn, session_state, figure_output, figure_state]
+        fn=_handle_upload_initial_ui, inputs=[file_input, chatbot, session_state, figure_state],
+        outputs=upload_outputs, concurrency_limit=None,
+        js="(file, history, ...args) => { window.spatchatMovement?.begin(); return [file, window.spatchatMovement?.stampChat(history) ?? history, ...args]; }",
     ).then(_datasheet_update, inputs=session_state, outputs=[datasheet, datasheet_empty]).then(
-        lambda f, sid, lib, figs, mh: _register_dataset(f, sid, lib, figs, mh),
-        inputs=[file_input, session_state, library_state, figure_state, map_output],
-        outputs=[library_state, dataset_selector],
-    ).then(_move_files_views_open, inputs=session_state, outputs=files_panel.outputs, show_progress="hidden"
-    ).then(lambda: _select_tab("map"), inputs=None, outputs=main_tabs)
+        _move_files_views_open, inputs=session_state, outputs=files_panel.outputs, show_progress="hidden"
+    )
     sample_btn.click(
-        fn=_load_sample_data_ui,
-        inputs=[chatbot, session_state, figure_state],
-        outputs=[chatbot, status_output, x_col, y_col, crs_text, map_output, x_col, y_col, crs_text, confirm_btn, download_btn, session_state, figure_output, figure_state]
+        fn=_load_sample_data_ui, inputs=[chatbot, session_state, figure_state],
+        outputs=upload_outputs, concurrency_limit=None,
+        js="(history, ...args) => { window.spatchatMovement?.begin(); return [window.spatchatMovement?.stampChat(history) ?? history, ...args]; }",
     ).then(_datasheet_update, inputs=session_state, outputs=[datasheet, datasheet_empty]).then(
-        lambda sid, lib, figs, mh: _register_dataset("Sample data", sid, lib, figs, mh),
-        inputs=[session_state, library_state, figure_state, map_output],
-        outputs=[library_state, dataset_selector],
-    ).then(_move_files_views_open, inputs=session_state, outputs=files_panel.outputs, show_progress="hidden"
-    ).then(lambda: _select_tab("map"), inputs=None, outputs=main_tabs)
-    confirm_btn.click(fn=_confirm_and_hint_ui, inputs=[x_col, y_col, crs_text, chatbot, session_state], outputs=[map_output, chatbot, status_output, session_state]).then(_datasheet_update, inputs=session_state, outputs=[datasheet, datasheet_empty]).then(
-        _sync_active_dataset,
-        inputs=[session_state, library_state, figure_state, map_output],
-        outputs=library_state,
-        show_progress="hidden",
-    ).then(lambda: _select_tab("map"), inputs=None, outputs=main_tabs)
+        _move_files_views_open, inputs=session_state, outputs=files_panel.outputs, show_progress="hidden"
+    )
+    confirm_api = gr.Button(visible=False)
+    confirm_api.click(_confirm_coordinates_api, inputs=[x_col, y_col, crs_text, chatbot, session_state],
+                      outputs=[map_output, chatbot, status_output, session_state], api_name="_confirm_and_hint_ui")
+    activate_api = gr.Button(visible=False)
+    dataset_id_api = gr.Textbox(visible=False)
+    activate_api.click(_activate_dataset_api, inputs=[dataset_id_api, session_state, chatbot],
+                       outputs=[chatbot, map_output, figure_output, figure_state, datasheet, datasheet_empty,
+                                main_tabs, session_state], api_name="_switch_dataset")
+    confirm_btn.click(
+        fn=_confirm_and_hint_ui, api_visibility="private", inputs=[x_col, y_col, crs_text, chatbot, session_state],
+        outputs=upload_outputs,
+        js="(x, y, crs, history, sid) => [x, y, crs, window.spatchatMovement?.stampChat(history) ?? history, sid]",
+    ).then(_datasheet_update, inputs=session_state, outputs=[datasheet, datasheet_empty]).then(
+        _move_files_views_open, inputs=session_state, outputs=files_panel.outputs, show_progress="hidden"
+    )
+    chat_outputs = [chatbot, map_output, download_btn, status_output, figure_output, figure_state, session_state]
+    chat_api = gr.Button(visible=False)
+    chat_api.click(metered_chat(room="move", message_index=1, deny=_chat_denied)(_handle_chat_ui),
+                   inputs=[chatbot, user_input, session_state, figure_state], outputs=chat_outputs,
+                   api_name="_handle_chat_ui", show_progress="hidden", concurrency_limit=None)
     gr.on(
         triggers=[user_input.submit, send_btn.click],
-        fn=metered_chat(room="move", message_index=1, deny=_chat_denied)(_handle_chat_ui),
+        fn=metered_chat(room="move", message_index=1, deny=_chat_with_files_denied)(_handle_chat_with_files),
         inputs=[chatbot, user_input, session_state, figure_state],
-        outputs=[chatbot, map_output, download_btn, status_output, figure_output, figure_state, session_state],
-        show_progress="hidden",
+        outputs=[*chat_outputs, *files_panel.outputs],
+        show_progress="hidden", api_visibility="private",
+        concurrency_limit=None, trigger_mode="multiple",
         js="""
         (chatHistory, message, sessionState, figureState) => {
             const text = message ?? "";
-            setTimeout(() => {
-                const input = document.querySelector('#spatchat-user-input textarea, #spatchat-user-input input');
-                if (input) {
-                    input.value = "";
-                    input.dispatchEvent(new Event('input', { bubbles: true }));
-                }
-            }, 0);
-            return [chatHistory, text, sessionState, figureState];
+            if (text.trim()) window.spatchatMovement?.begin(text);
+            const input = document.querySelector('#spatchat-user-input textarea, #spatchat-user-input input');
+            if (input?.value === text) {
+                input.value = "";
+                input.dispatchEvent(new Event('input', { bubbles: true }));
+            }
+            return [window.spatchatMovement?.stampChat(chatHistory) ?? chatHistory, text, sessionState, figureState];
         }
         """,
     ).then(_datasheet_update, inputs=session_state, outputs=[datasheet, datasheet_empty], show_progress="hidden").then(
-        _move_files_views, inputs=session_state, outputs=files_panel.outputs, show_progress="hidden"
-    ).then(
-        _consume_next_tab, inputs=session_state, outputs=main_tabs, show_progress="hidden"
-    ).then(
-        _sync_active_dataset,
-        inputs=[session_state, library_state, figure_state, map_output],
-        outputs=library_state,
-        show_progress="hidden",
+        _consume_next_tab, inputs=session_state, outputs=[main_tabs, navigation_signal], show_progress="hidden", api_visibility="private"
     )
     files_panel.refresh_btn.click(_move_files_views, inputs=session_state, outputs=files_panel.outputs)
     files_panel.remove_btn.click(
         _move_files_remove,
-        inputs=[*files_panel.selections, chatbot, session_state, library_state],
+        inputs=[*files_panel.selections, chatbot, session_state],
         outputs=[*files_panel.outputs, chatbot, map_output, figure_output, figure_state, datasheet, datasheet_empty,
-                 library_state, dataset_selector, download_btn],
+                 download_btn, selected_dataset, files_panel.make_active, files_panel.preview_mode],
     )
     files_panel.table.input(_move_files_download, inputs=[*files_panel.selections, session_state],
                             outputs=files_panel.download_btn, show_progress="hidden")
+    files_panel.table.select(_open_movement_file, inputs=[files_panel.paths, session_state],
+                            outputs=[files_panel.p_info, files_panel.p_table, files_panel.p_image,
+                                     selected_dataset, files_panel.make_active, files_panel.preview_mode],
+                            show_progress="hidden", api_visibility="private")
+    files_panel.preview_mode.input(
+        _preview_dataset_format, inputs=[files_panel.preview_mode, selected_dataset, session_state],
+        outputs=[files_panel.p_info, files_panel.p_table, files_panel.p_image], show_progress="hidden", api_visibility="private",
+    )
+    files_panel.make_active.click(
+        _activate_dataset_with_files, inputs=[selected_dataset, session_state, chatbot],
+        outputs=[chatbot, map_output, figure_output, figure_state, datasheet, datasheet_empty,
+                 download_btn, files_panel.make_active, session_state, *files_panel.outputs],
+        show_progress="hidden", api_visibility="private",
+    )
+    archive_resolve.click(
+        _historical_archive, inputs=[archive_request, session_state],
+        outputs=[files_panel.archive_status, files_panel.archive_download], show_progress="hidden",
+    )
     for _chip, _label in zip(chip_buttons, _SUGGESTION_CHIPS):
         _chip.click(fn=None, js=_chip_js(_label))
-    dataset_selector.input(
-        _switch_dataset,
-        inputs=[dataset_selector, library_state, session_state, chatbot],
-        outputs=[chatbot, map_output, figure_output, figure_state, datasheet, datasheet_empty, main_tabs, library_state],
-    )
     demo.unload(_cleanup_current_browser_session)
 
 
