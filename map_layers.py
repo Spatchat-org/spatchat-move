@@ -4,6 +4,7 @@ import os
 import random
 
 import numpy as np
+import pandas as pd
 import folium
 import rasterio
 import matplotlib.pyplot as plt
@@ -24,6 +25,7 @@ from rasterio.warp import (
 from rasterio.transform import array_bounds
 
 from branca.element import MacroElement, Template
+from movement_science import _ANIMAL_PALETTE
 
 
 # =============================================================================
@@ -31,10 +33,7 @@ from branca.element import MacroElement, Template
 # =============================================================================
 
 # One color per animal, from a fixed palette with no green (the old code drew a random color each time).
-_ANIMAL_PALETTE = [
-    "#fa6a98", "#e4572e", "#9b3dbf", "#f2a900", "#0891b2",
-    "#d6336c", "#7c4a2d", "#475569", "#4f46e5", "#c2410c",
-]
+
 
 
 def _esc(value) -> str:
@@ -1291,6 +1290,22 @@ def _add_canvas_points(layer, track, animal, color, has_timestamp):
     return len(points)
 
 
+def _map_with_summary(m, df):
+    count = df["animal_id"].nunique() if "animal_id" in df else 1
+    summary = f"{len(df):,} locations · {count} {'animal' if count == 1 else 'animals'}"
+    animals = df["animal_id"].dropna().unique() if "animal_id" in df else []
+    name = _esc(animals[0]) if count == 1 and len(animals) and str(animals[0]) != "Animal_1" else "Movement track"
+    period = "No timestamps"
+    if "timestamp" in df:
+        dates = pd.to_datetime(df["timestamp"], errors="coerce", utc=True).dropna()
+        if not dates.empty:
+            start, end = dates.min().date(), dates.max().date()
+            period = f"{start:%b %d, %Y}" if start == end else f"{start:%b %d, %Y} – {end:%b %d, %Y}"
+    identities = _esc(", ".join(map(str, animals)))
+    return (f'<span hidden data-track-summary data-name="{name}" data-period="{period}" data-animals="{identities}">{summary}</span>'
+            + m._repr_html_())
+
+
 def build_preview_map(df):
 
     has_timestamp = (
@@ -1377,7 +1392,7 @@ def build_preview_map(df):
         df,
     )
 
-    return m._repr_html_()
+    return _map_with_summary(m, df)
 
 
 # =============================================================================
@@ -2673,4 +2688,4 @@ def build_results_map(
         df,
     )
 
-    return m._repr_html_()
+    return _map_with_summary(m, df)
