@@ -1,0 +1,28 @@
+<header class="movement-header movement-mobile" data-movement-controls>
+  <div class="movement-bar">
+    <a href="https://spatchat.org/browse" target="_top" aria-label="SpatChat rooms">
+      <svg width="16" height="16" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="1.8" aria-hidden="true"><path d="m12 5-5 5 5 5"/></svg>
+      <span>SpatChat</span>
+    </a>
+    <h1>Movement</h1>
+    <details>
+      <summary aria-label="Room options"><span aria-hidden="true">•••</span></summary>
+      <div class="movement-menu">
+        <a href="https://spatchat.org/browse" target="_top">All rooms</a>
+        <a class="sp-gated" href="/account">Account</a>
+        <button type="button" data-action="theme">Switch theme</button>
+        {{share}}
+        <button type="button" data-action="methods">All methods and parameters</button>
+        <details class="movement-citation">
+          <summary>Citation</summary>
+          <p>{{citation}}</p>
+        </details>
+      </div>
+    </details>
+  </div>
+  <nav aria-label="Movement views">
+    <button type="button" data-view="Map" aria-current="page" aria-controls="spatchat-mapcol" data-panel="spatchat-map-pane">Map</button>
+    <button type="button" data-view="Plots" aria-controls="spatchat-mapcol" data-panel="spatchat-plots-pane">Plots</button>
+    <button type="button" data-view="Files" aria-controls="spatchat-mapcol" data-panel="spatchat-files-pane">Files</button>
+  </nav>
+</header>

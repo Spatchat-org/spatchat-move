@@ -1,6 +1,7 @@
 # storage.py
 import contextvars
 import json
+import math
 import os
 import shutil
 import zipfile
@@ -251,6 +252,30 @@ def clear_all_results():
     os.makedirs(outdir, exist_ok=True)
 
 
+ANALYSIS_FIELDS = ("mcp_results", "kde_results", "akde_results", "locoh_results",
+                   "dbbmm_results", "repro_manifest")
+
+
+def analysis_results():
+    """Return the results owned by the active private execution context."""
+    state = _state()
+    return {key: state[key] for key in ANALYSIS_FIELDS}
+
+
+def write_results_at(results, output_dir):
+    """Write scientific exports from a publication without changing the calling context."""
+    from uuid import uuid4
+
+    key = uuid4().hex
+    token = _CURRENT_SESSION.set(key)
+    try:
+        _state().update(results, output_dir=str(output_dir))
+        write_analysis_assets()
+    finally:
+        _SESSION_STATE.pop(key, None)
+        _CURRENT_SESSION.reset(token)
+
+
 def _write_mcp_assets(rows_accum: list[tuple], outdir: str):
     features = []
     for animal, percents in mcp_results.items():
@@ -285,8 +310,8 @@ def _write_kde_assets(rows_accum: list[tuple], outdir: str):
             rows_accum.append((animal, f"KDE-{percent}", area))
             index["animals"][animal][str(percent)] = {
                 "area_km2": area,
-                "geotiff": v.get("geotiff"),
-                "geojson": v.get("geojson"),
+                "geotiff": os.path.basename(v["geotiff"]) if v.get("geotiff") else None,
+                "geojson": "kdes_all.geojson",
             }
 
             feat_list = []
@@ -336,6 +361,21 @@ def _write_kde_assets(rows_accum: list[tuple], outdir: str):
                 pass
 
 
+def _portable_model_meta(meta):
+    # Selection algorithms can return infinite diagnostic scores for unavailable fits.
+    metadata = dict(meta)
+    if metadata.get("auto_candidates"):
+        candidates = []
+        for candidate in metadata["auto_candidates"]:
+            unavailable = [key for key, value in candidate.items()
+                           if isinstance(value, float) and not math.isfinite(value)]
+            if unavailable:
+                candidate = {**candidate, **dict.fromkeys(unavailable), "unavailable_scores": unavailable}
+            candidates.append(candidate)
+        metadata["auto_candidates"] = candidates
+    return metadata
+
+
 def _write_akde_assets(rows_accum: list[tuple], outdir: str):
     index = {"animals": {}}
     any_akde = False
@@ -354,13 +394,16 @@ def _write_akde_assets(rows_accum: list[tuple], outdir: str):
                 ci_low = float(ci95[0])
                 ci_high = float(ci95[1])
             rows_accum.append((animal, f"AKDE-{percent}", area, ci_low, ci_high))
+            meta = _portable_model_meta(v.get("meta") or {})
+            if meta.get("variogram_plot"):
+                meta["variogram_plot"] = os.path.basename(meta["variogram_plot"])
             index["animals"][animal][str(percent)] = {
                 "area_km2": area,
                 "area_ci95_km2": ci95,
-                "geotiff": v.get("geotiff"),
-                "geojson": v.get("geojson"),
-                "ci_geojson": v.get("ci_geojson"),
-                "meta": v.get("meta"),
+                "geotiff": os.path.basename(v["geotiff"]) if v.get("geotiff") else None,
+                "geojson": "akdes_all.geojson",
+                "ci_geojson": "akdes_all.geojson" if v.get("ci_geojson") or v.get("ci_contours") else None,
+                "meta": meta,
             }
 
             feat_list = []
@@ -449,7 +492,7 @@ def _write_akde_assets(rows_accum: list[tuple], outdir: str):
 
     if any_akde:
         with open(os.path.join(outdir, "akde_index.json"), "w", encoding="utf-8") as f:
-            json.dump(index, f, indent=2)
+            json.dump(index, f, indent=2, allow_nan=False)
 
     if features_all:
         with open(os.path.join(outdir, "akdes_all.geojson"), "w", encoding="utf-8") as f:
@@ -520,7 +563,7 @@ def _write_dbbmm_assets(rows_accum: list[tuple], outdir: str):
             geotiff = getattr(data, "geotiff", None)
             iso_list = getattr(data, "isopleths", []) or []
 
-        index["animals"][animal] = {"geotiff": geotiff, "isopleths": []}
+        index["animals"][animal] = {"geotiff": os.path.basename(geotiff) if geotiff else None, "isopleths": []}
         for item in iso_list:
             p = int(item.get("percent"))
             area = float(item.get("area_sq_km", 0.0))
@@ -543,7 +586,7 @@ def _write_dbbmm_assets(rows_accum: list[tuple], outdir: str):
             json.dump({"type": "FeatureCollection", "features": features_all}, f)
 
 
-def save_all_mcps_zip():
+def write_analysis_assets():
     outdir = get_output_dir()
     os.makedirs(outdir, exist_ok=True)
     rows: list[tuple] = []
@@ -580,13 +623,17 @@ def save_all_mcps_zip():
         df.sort_values(["animal_id", "type"], inplace=True)
         df.to_csv(os.path.join(outdir, "home_range_areas.csv"), index=False)
 
+def save_all_mcps_zip(*, write_assets=True):
+    if write_assets:
+        write_analysis_assets()
+    outdir = get_output_dir()
     archive = os.path.join(outdir, "spatchat_results.zip")
     if os.path.exists(archive):
         os.remove(archive)
     with zipfile.ZipFile(archive, "w", zipfile.ZIP_DEFLATED) as zipf:
         for root, _, files in os.walk(outdir):
             for file in files:
-                if file.endswith(".zip"):
+                if file.endswith(".zip") or file == "_spatchat_cached_df.csv":
                     continue
                 full_path = os.path.join(root, file)
                 rel_path = os.path.relpath(full_path, outdir)
